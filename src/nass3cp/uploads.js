@@ -119,7 +119,7 @@
       updateLink(view, view.item);
     });
     const view = {row, name, path, phase, problem, bar, detail, cancel, retry, details, item,
-      linkRow: null, linkCell: null};
+      linkRow: null, linkCell: null, linkList: null, linkCopy: null, linkSignature: null, linkFields: null};
     return view;
   }
   function linkText(value) {
@@ -159,6 +159,30 @@
     if (typeof link.retransmissions === "number") add("Retransmissions", String(link.retransmissions));
     return fields;
   }
+  function linkPlainText(fields) {
+    return fields.map(([label, value]) => label + ": " + value).join("\n");
+  }
+  async function copyLink(view) {
+    const text = linkPlainText(view.linkFields || []);
+    let copied = false;
+    try {
+      if (navigator.clipboard && window.isSecureContext) {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      }
+    } catch (_) { copied = false; }
+    if (!copied) {
+      // Select the panel text so the browser's own copy command still works.
+      const range = document.createRange();
+      range.selectNodeContents(view.linkList);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      try { copied = document.execCommand("copy"); } catch (_) { copied = false; }
+    }
+    view.linkCopy.textContent = copied ? "Copied" : "Press Ctrl+C";
+    setTimeout(() => { view.linkCopy.textContent = "Copy"; }, 1500);
+  }
   function updateLink(view, item) {
     const link = item && item.transport === "nathole" && item.link && typeof item.link === "object" ? item.link : null;
     view.details.hidden = !link;
@@ -180,15 +204,27 @@
       view.linkRow.id = "upload-link-" + item.id;
       view.linkCell = element("td", "", view.linkRow);
       view.linkCell.colSpan = 4;
+      const toolbar = element("div", "link-toolbar", view.linkCell);
+      view.linkCopy = element("button", "secondary", toolbar);
+      view.linkCopy.type = "button";
+      view.linkCopy.textContent = "Copy";
+      view.linkCopy.setAttribute("aria-label", "Copy nathole link details");
+      view.linkCopy.addEventListener("click", () => { copyLink(view); });
+      view.linkList = element("dl", "link-details", view.linkCell);
       view.details.setAttribute("aria-controls", view.linkRow.id);
     }
     if (view.row.nextSibling !== view.linkRow) view.row.after(view.linkRow);
     view.linkRow.hidden = false;
-    view.linkCell.textContent = "";
-    const list = element("dl", "link-details", view.linkCell);
-    for (const [label, value] of linkFields(link)) {
-      element("dt", "", list).textContent = label;
-      element("dd", "", list).textContent = value;
+    // Rebuild only when a value changed, so a text selection survives polling.
+    const fields = linkFields(link);
+    const signature = JSON.stringify(fields);
+    if (view.linkSignature === signature) return;
+    view.linkSignature = signature;
+    view.linkFields = fields;
+    view.linkList.textContent = "";
+    for (const [label, value] of fields) {
+      element("dt", "", view.linkList).textContent = label;
+      element("dd", "", view.linkList).textContent = value;
     }
   }
   function render(data) {
