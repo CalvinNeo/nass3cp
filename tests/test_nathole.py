@@ -108,6 +108,8 @@ class LinkStatusTests(unittest.TestCase):
         "[client] DIRECT_OK pongs=3 remote=198.51.100.7:52000 mean_rtt_ms=12.345",
         "[tunnel] TUNNEL_READY listen=127.0.0.1:5000 mutual_TLS=true",
         "[tunnel] closed sent_bytes=1024 received_bytes=2048 retransmissions=7",
+        "[client] NAT mapping=stable filtering=port-restricted type=NAT3 "
+        "samples=[203.0.113.5:41000,203.0.113.5:41000,203.0.113.5:41000]",
     )
 
     def test_worker_log_lines_become_a_structured_link_snapshot(self):
@@ -130,6 +132,8 @@ class LinkStatusTests(unittest.TestCase):
         self.assertEqual((snapshot["tunnel_sent"], snapshot["tunnel_received"], snapshot["retransmissions"]),
                          (1024, 2048, 7))
         self.assertEqual((snapshot["endpoint"], snapshot["retries"]), (None, 0))
+        self.assertEqual((snapshot["nat_mapping"], snapshot["nat_filtering"], snapshot["nat_type"]),
+                         ("stable", "port-restricted", "NAT3"))
         self.assertNotIn("unrelated", json.dumps(snapshot))
         with service.condition:
             service.process = object()
@@ -153,6 +157,7 @@ class LinkStatusTests(unittest.TestCase):
         self.assertNotIn("round_trips", snapshot)
         self.assertNotIn("local", snapshot)
         self.assertEqual(snapshot["tunnel_sent"], 1024)
+        self.assertEqual(snapshot["nat_type"], "NAT3")
 
     def test_client_tunnel_reports_idle_before_any_connection(self):
         tunnel = ClientTunnel(Mock(), {"server_id": "a" * 32, "coordinator": "127.0.0.1:40000"})
@@ -417,6 +422,15 @@ class NatholeIntegrationTests(unittest.TestCase):
                         self.assertEqual(link["round_trips"], 3)
                         self.assertEqual(link["strategy"], "predict")
                         self.assertEqual(len(link["samples"]), 3)
+                        deadline = time.monotonic() + 15
+                        while "nat_type" not in link and time.monotonic() < deadline:
+                            time.sleep(0.05)
+                            _, _, data = request("GET", "/api/downloads")
+                            link = next(value for value in json.loads(data)["items"]
+                                        if value["id"] == download_id)["link"]
+                        self.assertEqual(link["nat_mapping"], "stable")
+                        self.assertEqual(link["nat_filtering"], "address-restricted-or-full-cone")
+                        self.assertEqual(link["nat_type"], "NAT1/NAT2")
                         code, _, data = request("GET", "/api/downloads/" + download_id + "/file")
                         self.assertEqual((code, data), (200, payload))
                         self.assertEqual(len(list(app.nathole.peer_directory.iterdir())), 1)

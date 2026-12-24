@@ -175,6 +175,9 @@
     if (typeof link.round_trips === "number") add("Verified round trips", String(link.round_trips));
     if (link.direct === true) add("Last result", "Direct path");
     else if (link.direct === false) add("Last result", "No direct path");
+    if (typeof link.nat_type === "string") add("NAT type", link.nat_type);
+    if (typeof link.nat_mapping === "string") add("NAT mapping", link.nat_mapping);
+    if (typeof link.nat_filtering === "string") add("NAT filtering", link.nat_filtering);
     if (typeof link.round === "number") add("Hole-punching round", String(link.round));
     if (typeof link.strategy === "string") {
       add("Strategy", link.strategy + (typeof link.label === "string" ? " (" + link.label + ")" : ""));

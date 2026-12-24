@@ -39,6 +39,8 @@ _LINK_LINES = (
     ("ready", re.compile(r"^\[tunnel\] TUNNEL_READY (?:listen|target)=(?P<endpoint>\S+) mutual_TLS=(?P<mutual>\S+)\s*$")),
     ("closed", re.compile(r"^\[tunnel\] closed sent_bytes=(?P<sent>\d+) received_bytes=(?P<received>\d+) "
                           r"retransmissions=(?P<retransmissions>\d+)\s*$")),
+    ("nat", re.compile(r"^\[[^\]]+\] NAT mapping=(?P<mapping>\S+) filtering=(?P<filtering>\S+) "
+                       r"type=(?P<type>\S+)(?:\s+samples=\[[^\]]*\])?\s*$")),
 )
 _ATTEMPT_FIELDS = ("round", "samples", "label", "strategy", "advertised", "sockets", "local", "round_trips")
 
@@ -194,6 +196,9 @@ class ServiceProcess:
                                      mean_rtt_ms=float(match.group("rtt")))
                 elif kind == "ready":
                     self.link["mutual_tls"] = match.group("mutual") == "true"
+                elif kind == "nat":
+                    self.link.update(nat_mapping=match.group("mapping"),
+                                     nat_filtering=match.group("filtering"), nat_type=match.group("type"))
                 else:
                     self.link.update(tunnel_sent=int(match.group("sent")),
                                      tunnel_received=int(match.group("received")),
