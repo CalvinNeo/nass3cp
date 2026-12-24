@@ -1913,9 +1913,6 @@ def validate_server_config(config: ServerConfig) -> Optional[ssl.SSLContext]:
     if config.nathole is not None:
         from .nathole import validate_keys, validate_program
         validate_program(config.nathole.program)
-        for private in (config.state_dir / "nathole", config.nathole.keys_dir):
-            if private is not None and any(_inside(private.resolve(), root.resolve()) for root in config.allowed_roots):
-                raise ConfigError("nathole credentials must be outside allowed_roots")
         if config.nathole.keys_dir is not None:
             validate_keys(config.nathole.keys_dir, True)
     if not config.tls_enabled:

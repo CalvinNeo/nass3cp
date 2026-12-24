@@ -111,7 +111,10 @@ Profiles are bound to the original NAS endpoint and persistent NAS identity,
 not a temporary localhost tunnel port. Windows directories get a DACL restricted
 to the current user and SYSTEM; Unix directories/files use 0700/0600. No NAS
 password is included in these profiles. NAS peers live under
-`<state_dir>/nathole/peers/<device-id>` and must be outside `allowed_roots`.
+`<state_dir>/nathole/peers/<device-id>`. The service does not enforce a location
+for them: if that directory sits inside an `allowed_roots` entry, clients that can
+read the share through the file API can also read the tunnel credentials, so prefer
+keeping `state_dir` and `keys_dir` outside shared roots.
 Registration retries reuse pending credentials after a lost response.
 Only one browser session can own the same local NAS profile at a time; an OS file
 lock prevents concurrent key generation and conflicting connections to its room.
