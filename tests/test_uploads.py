@@ -273,6 +273,40 @@ class UploadTests(unittest.TestCase):
         self.wait_for(manager, second, "complete")
         self.assertEqual(self.saved["/share/second"], b"x")
 
+    def test_nathole_upload_exposes_link_status_and_s3_does_not(self):
+        link = {"state": "ready", "coordinator": "127.0.0.1:40000", "endpoint": "127.0.0.1:5000"}
+
+        class FakeDirect:
+            def upload(self, source, path, mtime_ns, progress, cancel):
+                size = Path(source).stat().st_size
+                progress("waiting for nathole", 0, 0)
+                progress("upload via nathole", size, size)
+
+            def link_status(self):
+                return link
+
+        class BrokenDirect(FakeDirect):
+            def link_status(self):
+                raise RuntimeError("unavailable")
+
+        manager = UploadManager(self.factory, direct_transfers=FakeDirect(), transports=("s3", "nathole"))
+        self.managers.append(manager)
+        identifier = manager.enqueue({"path": "/share", "transport": "nathole", "files": [
+            {"name": "direct.bin", "size": 8, "mtime_ms": 1}]})["enqueued_ids"][0]
+        manager.receive(identifier, io.BytesIO(b"nathole!"), 8)
+        item = self.wait_for(manager, identifier, "complete")
+        self.assertEqual(item["transport"], "nathole")
+        self.assertEqual(item["link"], link)
+        s3 = self.enqueue(manager, "s3.bin", 1)
+        manager.receive(s3, io.BytesIO(b"x"), 1)
+        self.assertNotIn("link", self.wait_for(manager, s3, "complete"))
+        broken = UploadManager(self.factory, direct_transfers=BrokenDirect(), transports=("s3", "nathole"))
+        self.managers.append(broken)
+        identifier = broken.enqueue({"path": "/share", "transport": "nathole", "files": [
+            {"name": "broken.bin", "size": 1, "mtime_ms": 1}]})["enqueued_ids"][0]
+        broken.receive(identifier, io.BytesIO(b"x"), 1)
+        self.assertNotIn("link", self.wait_for(broken, identifier, "complete"))
+
     def test_progress_callback_cancellation_before_commit_cannot_save_on_nas(self):
         api = self.factory()
         event = threading.Event()

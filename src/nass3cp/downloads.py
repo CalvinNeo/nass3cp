@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional
 
 from .client import ApiClient, download
+from .direct import link_snapshot
 from .errors import DownloadCancelled, Nass3cpError
 
 
@@ -110,12 +111,9 @@ class DownloadManager:
             "transport": item.transport,
             "bytes_per_second": int(item.received / elapsed) if elapsed > 0 else 0,
         }
-        if item.transport == "nathole" and self.direct_transfers is not None:
-            try:
-                link = self.direct_transfers.link_status()
-            except Exception:
-                link = None
-            if isinstance(link, dict):
+        if item.transport == "nathole":
+            link = link_snapshot(self.direct_transfers)
+            if link is not None:
                 value["link"] = link
         return value
 

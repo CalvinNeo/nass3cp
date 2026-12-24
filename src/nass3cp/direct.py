@@ -256,3 +256,14 @@ class DirectTransfers:
 
     def close(self):
         self.tunnel.close()
+
+
+def link_snapshot(direct_transfers):
+    """Return the tunnel description for queue items, or None when unavailable."""
+    if direct_transfers is None:
+        return None
+    try:
+        link = direct_transfers.link_status()
+    except Exception:
+        return None
+    return link if isinstance(link, dict) else None

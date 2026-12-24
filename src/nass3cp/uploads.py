@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable, Dict, Mapping, Optional
 
 from .client import ApiClient, upload
+from .direct import link_snapshot
 from .errors import Nass3cpError, UploadCancelled
 
 
@@ -80,13 +81,18 @@ class UploadManager:
             items = []
             for item in self._items.values():
                 elapsed = (item.finished or time.monotonic()) - item.started if item.started else 0
-                items.append({
+                value = {
                     "id": item.id, "path": item.path, "name": item.name, "size": item.size,
                     "mtime_ms": item.mtime_ms, "status": item.status, "phase": item.phase,
                     "received": item.received, "sent": item.sent, "error": item.error,
                     "transport": item.transport,
                     "bytes_per_second": int(item.sent / elapsed) if elapsed > 0 else 0,
-                })
+                }
+                if item.transport == "nathole":
+                    link = link_snapshot(self.direct_transfers)
+                    if link is not None:
+                        value["link"] = link
+                items.append(value)
             return {"items": items, "concurrency": 1, "busy": self._active is not None}
 
     def enqueue(self, body: Mapping[str, Any]) -> Dict[str, Any]:

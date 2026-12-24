@@ -405,6 +405,8 @@ class NatholeIntegrationTests(unittest.TestCase):
                         self.assertEqual(code, 202, data)
                         item = wait_item("uploads", upload_id, "complete")
                         self.assertEqual(item["transport"], "nathole")
+                        self.assertEqual(item["link"]["state"], "ready")
+                        self.assertTrue(item["link"]["endpoint"].startswith("127.0.0.1:"))
                         self.assertEqual((config.allowed_roots[0] / "测试.bin").read_bytes(), payload)
                         code, _, data = request("POST", "/api/downloads", {
                             "paths": ["测试.bin"], "transport": "nathole"}, "download")

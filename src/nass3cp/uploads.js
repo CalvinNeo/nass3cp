@@ -13,6 +13,7 @@
   const folder = form.dataset.path.replace(/^nas:/, "") || ".";
   const terminal = new Set(["complete", "failed", "cancelled"]);
   const views = new Map();
+  const expanded = new Set();
   const localFiles = new Map();
   const cancelling = new Set();
   let state = {items: [], busy: false};
@@ -107,7 +108,88 @@
       } catch (problem) { showError(problem.message); }
       finally { retry.disabled = false; }
     });
-    return {row, name, path, phase, problem, bar, detail, cancel, retry};
+    const details = element("button", "secondary", actions);
+    details.type = "button";
+    details.textContent = "Details";
+    details.hidden = true;
+    details.setAttribute("aria-label", "Show nathole link details for " + item.name);
+    details.addEventListener("click", () => {
+      if (expanded.has(item.id)) expanded.delete(item.id);
+      else expanded.add(item.id);
+      updateLink(view, view.item);
+    });
+    const view = {row, name, path, phase, problem, bar, detail, cancel, retry, details, item,
+      linkRow: null, linkCell: null};
+    return view;
+  }
+  function linkText(value) {
+    return typeof value === "string" ? value : (typeof value === "number" ? String(value) : "");
+  }
+  function linkFields(link) {
+    const states = {idle: "Not started", starting: "Starting", waiting: "Waiting for the peer (hole punching)",
+      ready: "Ready", stopped: "Stopped"};
+    const fields = [["State", states[link.state] || linkText(link.state) || "Unknown"]];
+    const add = (label, value) => { if (value) fields.push([label, value]); };
+    add("Coordinator", linkText(link.coordinator));
+    add("Room", linkText(link.room));
+    add("NAS identity", linkText(link.nas_id));
+    add("Local endpoint", linkText(link.endpoint));
+    add("Peer address", linkText(link.remote));
+    if (typeof link.mean_rtt_ms === "number") add("Mean RTT", link.mean_rtt_ms.toFixed(1) + " ms");
+    if (typeof link.round_trips === "number") add("Verified round trips", String(link.round_trips));
+    if (link.direct === true) add("Last result", "Direct path");
+    else if (link.direct === false) add("Last result", "No direct path");
+    if (typeof link.nat_type === "string") add("NAT type", link.nat_type);
+    if (typeof link.nat_mapping === "string") add("NAT mapping", link.nat_mapping);
+    if (typeof link.nat_filtering === "string") add("NAT filtering", link.nat_filtering);
+    if (typeof link.round === "number") add("Hole-punching round", String(link.round));
+    if (typeof link.strategy === "string") {
+      add("Strategy", link.strategy + (typeof link.label === "string" ? " (" + link.label + ")" : ""));
+    }
+    if (Array.isArray(link.samples)) {
+      const samples = link.samples.filter(value => typeof value === "string");
+      if (samples.length) add("Public mappings", samples.join(", "));
+    }
+    add("Advertised", linkText(link.advertised));
+    if (typeof link.retries === "number" && link.retries > 0) add("Retries", String(link.retries));
+    if (typeof link.mutual_tls === "boolean") add("Mutual TLS", link.mutual_tls ? "yes" : "no");
+    if (typeof link.tunnel_sent === "number" && typeof link.tunnel_received === "number") {
+      add("Last tunnel bytes", bytes(link.tunnel_sent) + " sent · " + bytes(link.tunnel_received) + " received");
+    }
+    if (typeof link.retransmissions === "number") add("Retransmissions", String(link.retransmissions));
+    return fields;
+  }
+  function updateLink(view, item) {
+    const link = item && item.transport === "nathole" && item.link && typeof item.link === "object" ? item.link : null;
+    view.details.hidden = !link;
+    if (!link) {
+      expanded.delete(item.id);
+      if (view.linkRow) view.linkRow.hidden = true;
+      return;
+    }
+    const open = expanded.has(item.id);
+    view.details.textContent = open ? "Hide details" : "Details";
+    view.details.setAttribute("aria-expanded", open ? "true" : "false");
+    if (!open) {
+      if (view.linkRow) view.linkRow.hidden = true;
+      return;
+    }
+    if (!view.linkRow) {
+      view.linkRow = document.createElement("tr");
+      view.linkRow.className = "download-link";
+      view.linkRow.id = "upload-link-" + item.id;
+      view.linkCell = element("td", "", view.linkRow);
+      view.linkCell.colSpan = 4;
+      view.details.setAttribute("aria-controls", view.linkRow.id);
+    }
+    if (view.row.nextSibling !== view.linkRow) view.row.after(view.linkRow);
+    view.linkRow.hidden = false;
+    view.linkCell.textContent = "";
+    const list = element("dl", "link-details", view.linkCell);
+    for (const [label, value] of linkFields(link)) {
+      element("dt", "", list).textContent = label;
+      element("dd", "", list).textContent = value;
+    }
   }
   function render(data) {
     state = data;
@@ -120,7 +202,13 @@
     summary.textContent = pending + " pending · " + completed + " uploaded · One file at a time";
     const ids = new Set(data.items.map(item => item.id));
     for (const [id, view] of views) {
-      if (!ids.has(id)) { view.row.remove(); views.delete(id); localFiles.delete(id); }
+      if (!ids.has(id)) {
+        view.row.remove();
+        if (view.linkRow) view.linkRow.remove();
+        views.delete(id);
+        localFiles.delete(id);
+        expanded.delete(id);
+      }
     }
     for (const item of data.items) {
       if (!/^[0-9a-f]{32}$/.test(item.id)) continue;
@@ -148,6 +236,8 @@
       view.retry.hidden = !["failed", "cancelled"].includes(item.status);
       view.retry.textContent = localFiles.has(item.id) ? "Retry" : "Choose again";
       if (item.status === "complete") localFiles.delete(item.id);
+      view.item = item;
+      updateLink(view, item);
     }
     pump();
   }
