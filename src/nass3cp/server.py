@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import signal
+import socket
 import ssl
 import stat
 import sys
@@ -58,6 +59,10 @@ PUBLIC_FIELDS = (
     "updated_at",
     "error",
 )
+# A chunk acknowledgement has to answer well inside the client's HTTP timeout, so the
+# relay delete that precedes it gets a short budget of its own.
+ACK_DELETE_TIMEOUT = 5
+ACK_DELETE_ATTEMPTS = 2
 
 
 class ApiError(Exception):
@@ -948,17 +953,33 @@ class ServerApp:
                 raise ApiError(HTTPStatus.CONFLICT, "chunk_not_ready", "download chunk is not ready")
             if digest != expected_digest:
                 raise ApiError(HTTPStatus.CONFLICT, "digest_mismatch", "download chunk digest differs")
-            self._retry(
-                lambda: self.s3.delete_chunk(transfer_id, index),
-                "delete chunk %d" % index,
-            )
+            pending = self._pending_deletes(state)
+            try:
+                # Reclaim the relay object before the inflight slot is released, but
+                # never let a slow relay stall the acknowledgement: a client that waits
+                # longer than its own HTTP timeout aborts an otherwise healthy transfer.
+                self._retry(
+                    lambda: self.s3.delete_chunk(
+                        transfer_id, index, timeout=ACK_DELETE_TIMEOUT
+                    ),
+                    "delete chunk %d" % index,
+                    attempts=ACK_DELETE_ATTEMPTS,
+                )
+            except (S3Error, OSError, HTTPException) as exc:
+                # The receiver already holds the verified chunk, so the transfer keeps
+                # going. Retain the object record for transfer cleanup and the janitor.
+                LOG.warning(
+                    "deferred delete of chunk %d for %s: %s", index, transfer_id, exc
+                )
+                pending.append(index)
             ready.pop(str(index), None)
             consumed += 1
             state = self.store.update(
                 transfer_id,
                 ready_chunks=ready,
                 chunks_consumed=consumed,
-                objects_cleaned=consumed == int(state["chunks"]),
+                objects_cleaned=consumed == int(state["chunks"]) and not pending,
+                pending_deletes=pending,
             )
             self._pipeline_condition.notify_all()
             return state
@@ -984,9 +1005,13 @@ class ServerApp:
                     transfer_id,
                     status="complete",
                     error=None,
-                    objects_cleaned=True,
+                    objects_cleaned=not self._pending_deletes(state),
                 )
                 self._pipeline_condition.notify_all()
+                if not state["objects_cleaned"]:
+                    # Relay objects an acknowledgement could not delete in time are
+                    # reclaimed now instead of waiting for the transfer TTL.
+                    self.start_worker(self._cleanup_complete, transfer_id)
                 return state
         if state.get("status") in ("cleaning", "complete"):
             return state
@@ -995,27 +1020,28 @@ class ServerApp:
         return state
 
     def abort(self, transfer_id: str) -> Dict[str, Any]:
-        current = self.store.get(transfer_id)
-        if current.get("pipeline") is True and current.get("status") in (
-            "receiving",
-            "preparing",
-        ):
-            with self._pipeline_condition:
-                current = self.store.get(transfer_id)
-                if current.get("status") in ("receiving", "preparing"):
-                    state = self.store.update(
-                        transfer_id,
-                        status="error",
-                        error="transfer aborted by client",
-                    )
-                    self._pipeline_condition.notify_all()
-                    return state
-        state = self.store.transition(
-            transfer_id,
-            ("awaiting_upload", "ready", "error"),
-            "cleaning",
-            error="transfer aborted by client",
-        )
+        # Serialise with chunk acknowledgements and pipeline workers so an
+        # acknowledgement that is already in flight cannot rewrite an aborted
+        # transfer after its relay object has been reclaimed.
+        with self._pipeline_condition:
+            current = self.store.get(transfer_id)
+            if current.get("pipeline") is True and current.get("status") in (
+                "receiving",
+                "preparing",
+            ):
+                state = self.store.update(
+                    transfer_id,
+                    status="error",
+                    error="transfer aborted by client",
+                )
+                self._pipeline_condition.notify_all()
+                return state
+            state = self.store.transition(
+                transfer_id,
+                ("awaiting_upload", "ready", "error"),
+                "cleaning",
+                error="transfer aborted by client",
+            )
         self.start_worker(self._cleanup_error, transfer_id, "transfer aborted by client")
         return state
 
@@ -1550,6 +1576,14 @@ class ServerApp:
             return False
         return True
 
+    @staticmethod
+    def _pending_deletes(state: Mapping[str, Any]) -> List[int]:
+        """Relay objects an acknowledgement could not delete in time."""
+        raw = state.get("pending_deletes")
+        if not isinstance(raw, list):
+            return []
+        return [item for item in raw if isinstance(item, int) and not isinstance(item, bool)]
+
     def _cleanup_state_objects(self, state: Mapping[str, Any]) -> bool:
         transfer_id = str(state["id"])
         chunks = int(state["chunks"])
@@ -1562,8 +1596,10 @@ class ServerApp:
             return self._cleanup_objects(transfer_id, chunks)
         if start < 0 or start > chunks or inflight <= 0:
             return self._cleanup_objects(transfer_id, chunks)
+        pending = self._pending_deletes(state)
+        indexes = sorted(set(pending) | set(range(start, min(chunks, start + inflight))))
         errors = []
-        for index in range(start, min(chunks, start + inflight)):
+        for index in indexes:
             try:
                 self._retry(
                     lambda current=index: self.s3.delete_chunk(transfer_id, current),
@@ -1579,6 +1615,13 @@ class ServerApp:
                 errors[0],
             )
             return False
+        if pending:
+            # The retained objects are gone; drop the record so later sweeps do not
+            # retry them. The janitor may already have removed the transfer.
+            try:
+                self.store.update(transfer_id, pending_deletes=[])
+            except ApiError:
+                pass
         return True
 
     def _cleanup_complete(self, transfer_id: str) -> None:
@@ -1701,6 +1744,13 @@ class RequestHandler(BaseHTTPRequestHandler):
         return value
 
     def do_GET(self) -> None:
+        try:
+            self._handle_get()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
+            # The client stopped reading, so no response can be delivered anymore.
+            self.close_connection = True
+
+    def _handle_get(self) -> None:
         if not self._authorize():
             return
         try:
@@ -1748,11 +1798,20 @@ class RequestHandler(BaseHTTPRequestHandler):
             raise ApiError(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
         except (ApiError, SearchError) as exc:
             self._error(exc)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
+            raise
         except Exception:
             LOG.exception("unhandled GET error")
             self._error(ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, "internal_error", "internal server error"))
 
     def do_POST(self) -> None:
+        try:
+            self._handle_post()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
+            # The client stopped reading, so no response can be delivered anymore.
+            self.close_connection = True
+
+    def _handle_post(self) -> None:
         if not self._authorize():
             return
         try:
@@ -1837,6 +1896,8 @@ class RequestHandler(BaseHTTPRequestHandler):
             raise ApiError(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
         except (ApiError, SearchError) as exc:
             self._error(exc)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
+            raise
         except Exception:
             LOG.exception("unhandled POST error")
             self._error(ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, "internal_error", "internal server error"))

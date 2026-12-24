@@ -45,7 +45,7 @@ class FakeS3:
         except KeyError as exc:
             raise OSError("missing fake object") from exc
 
-    def delete_chunk(self, transfer_id, index):
+    def delete_chunk(self, transfer_id, index, timeout=None):
         if self.fail_deletes:
             raise OSError("simulated delete failure")
         self.objects.pop((transfer_id, index), None)
@@ -625,6 +625,114 @@ class ServerTransferTests(unittest.TestCase):
         self.assertFalse(self.fake.objects)
         self.assertTrue(self.app.store.get(transfer_id)["objects_cleaned"])
         self.assertEqual(source.read_bytes(), b"abcdefghijklmnop")
+
+    def test_pipeline_download_ack_survives_a_failing_relay_delete(self):
+        source = self.root / "slow-relay.bin"
+        source.write_bytes(b"abcdefgh")
+        state = self.app.create_download({"path": source.name, "inflight": 2})
+        transfer_id = state["id"]
+        self.app._prepare_download_pipeline(transfer_id)
+
+        with mock.patch.object(
+            self.fake, "delete_chunk", side_effect=OSError("relay unavailable")
+        ), mock.patch("nass3cp.server.time.sleep"), self.assertLogs(
+            "nass3cp.server", level="WARNING"
+        ):
+            acknowledged = self.app.acknowledge_download_chunk(
+                transfer_id, 0, {"sha256": hashlib.sha256(b"abcd").hexdigest()}
+            )
+
+        self.assertEqual(acknowledged["status"], "ready")
+        self.assertEqual(acknowledged["chunks_consumed"], 1)
+        self.assertFalse(acknowledged["objects_cleaned"])
+        self.assertIn((transfer_id, 0), self.fake.objects)
+        self.assertEqual(self.app.store.get(transfer_id)["pending_deletes"], [0])
+
+        # Transfer cleanup still removes the retained relay object.
+        self.assertTrue(self.app._cleanup_state_objects(self.app.store.get(transfer_id)))
+        self.assertFalse(self.fake.objects)
+        self.assertEqual(self.app.store.get(transfer_id)["pending_deletes"], [])
+
+    def test_abort_waits_for_an_acknowledgement_in_flight(self):
+        source = self.root / "racing-ack.bin"
+        source.write_bytes(b"abcdefgh")
+        state = self.app.create_download({"path": source.name, "inflight": 2})
+        transfer_id = state["id"]
+        self.app._prepare_download_pipeline(transfer_id)
+
+        entered = threading.Event()
+        release = threading.Event()
+        real_delete = self.fake.delete_chunk
+
+        def blocking_delete(current_transfer, index, timeout=None):
+            entered.set()
+            release.wait(5)
+            return real_delete(current_transfer, index)
+
+        acknowledged = {}
+
+        def acknowledge():
+            acknowledged["state"] = self.app.acknowledge_download_chunk(
+                transfer_id, 0, {"sha256": hashlib.sha256(b"abcd").hexdigest()}
+            )
+
+        with mock.patch.object(self.fake, "delete_chunk", side_effect=blocking_delete):
+            ack_thread = threading.Thread(target=acknowledge, daemon=True)
+            ack_thread.start()
+            self.assertTrue(entered.wait(5))
+            aborted = {}
+            abort_thread = threading.Thread(
+                target=lambda: aborted.update(state=self.app.abort(transfer_id)),
+                daemon=True,
+            )
+            abort_thread.start()
+            # The abort has to wait instead of racing the acknowledgement.
+            abort_thread.join(timeout=0.5)
+            self.assertTrue(abort_thread.is_alive())
+            release.set()
+            ack_thread.join(timeout=5)
+            abort_thread.join(timeout=5)
+
+        self.assertFalse(ack_thread.is_alive())
+        self.assertFalse(abort_thread.is_alive())
+        self.assertEqual(acknowledged["state"]["chunks_consumed"], 1)
+        final = self.app.store.get(transfer_id)
+        self.assertEqual(final["status"], "cleaning")
+        self.assertEqual(final["chunks_consumed"], 1)
+        self.assertNotIn((transfer_id, 0), self.fake.objects)
+
+    def test_http_response_to_a_departed_client_is_not_reported_as_an_error(self):
+        server = Nass3cpHTTPServer(("127.0.0.1", 0), RequestHandler, self.app)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            connection = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            with mock.patch.object(
+                RequestHandler, "_send_json", side_effect=BrokenPipeError("client left")
+            ), mock.patch("nass3cp.server.LOG.exception") as logged:
+                connection.request(
+                    "POST",
+                    "/v1/list",
+                    body=json.dumps({"path": "."}),
+                    headers={
+                        "Authorization": "Bearer password",
+                        "Content-Type": "application/json",
+                    },
+                )
+                with self.assertRaises(
+                    (
+                        http.client.RemoteDisconnected,
+                        http.client.BadStatusLine,
+                        ConnectionResetError,
+                    )
+                ):
+                    connection.getresponse()
+            self.assertFalse(logged.called)
+            connection.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
     def test_restart_marks_active_transfer_failed_and_removes_partial_file(self):
         state = self.app.create_upload({"path": "dest.bin", "size": 4, "overwrite": False})

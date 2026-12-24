@@ -210,8 +210,16 @@ class S3Relay:
     def get_chunk(self, transfer_id: str, index: int) -> BinaryIO:
         return self.request("GET", transfer_id, index)
 
-    def delete_chunk(self, transfer_id: str, index: int) -> None:
-        response = self.request("DELETE", transfer_id, index)
+    def delete_chunk(self, transfer_id: str, index: int, timeout: int = 300) -> None:
+        try:
+            response = self.request("DELETE", transfer_id, index, timeout=timeout)
+        except S3Error as exc:
+            cause = exc.__cause__
+            if isinstance(cause, HTTPError) and cause.code == 404:
+                # A retried or racing delete already removed the object, which is the
+                # outcome this call is asked to guarantee.
+                return
+            raise
         try:
             response.read()
         finally:
