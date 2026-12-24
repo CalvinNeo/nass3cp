@@ -26,6 +26,22 @@ LOG = logging.getLogger("nass3cp.nathole")
 KEY_FILES = ("ca.pem", "cert.pem", "key.pem", "secret.key")
 ID_PATTERN = re.compile(r"^[0-9a-f]{32}$")
 
+# Worker log lines that describe the current link. Only these structured fields
+# are kept for the local browser; arbitrary log text is never forwarded to it.
+_LINK_LINES = (
+    ("waiting", re.compile(r"^\[[^\]]+\] waiting for the second peer in room (?P<room>\S+)\s*$")),
+    ("round", re.compile(r"^\[[^\]]+\] round=(?P<round>\d+) samples=\[(?P<samples>[^\]]*)\] (?P<label>\S+) "
+                         r"strategy=(?P<strategy>\S+) advertised=(?P<advertised>\S+) sockets=(?P<sockets>\d+)\s*$")),
+    ("verified", re.compile(r"^\[[^\]]+\] VERIFIED round=(?P<round>\d+) local=(?P<local>\S+) remote=(?P<remote>\S+) "
+                            r"payload=\S+ round_trips=(?P<round_trips>\d+)\s*$")),
+    ("result", re.compile(r"^\[[^\]]+\] (?P<result>DIRECT_OK|NO_DIRECT_PATH) pongs=(?P<pongs>\d+) "
+                          r"remote=(?P<remote>\S+) mean_rtt_ms=(?P<rtt>[0-9.]+)\s*$")),
+    ("ready", re.compile(r"^\[tunnel\] TUNNEL_READY (?:listen|target)=(?P<endpoint>\S+) mutual_TLS=(?P<mutual>\S+)\s*$")),
+    ("closed", re.compile(r"^\[tunnel\] closed sent_bytes=(?P<sent>\d+) received_bytes=(?P<received>\d+) "
+                          r"retransmissions=(?P<retransmissions>\d+)\s*$")),
+)
+_ATTEMPT_FIELDS = ("round", "samples", "label", "strategy", "advertised", "sockets", "local", "round_trips")
+
 
 def remove_private_tree(path: Path, parent: Path) -> None:
     resolved = path.resolve()
@@ -121,6 +137,8 @@ class ServiceProcess:
         self.condition = threading.Condition(threading.RLock())
         self.started = False
         self.peers: Dict[str, str] = {}
+        self.link: Dict[str, Any] = {}
+        self.retries = 0
         self.responses: Dict[str, Any] = {}
         self.thread: Optional[threading.Thread] = None
 
@@ -140,10 +158,63 @@ class ServiceProcess:
             self.close()
             raise Nass3cpError("nathole service did not start; check its program and credential configuration")
 
-    @staticmethod
-    def _log(stream: Any) -> None:
+    def _log(self, stream: Any) -> None:
         for line in stream:
-            LOG.info("%s", line.rstrip())
+            text = line.rstrip()
+            LOG.info("%s", text)
+            self._observe(text)
+
+    def _observe(self, text: str) -> None:
+        """Record link facts from one worker log line without keeping its text."""
+        for kind, pattern in _LINK_LINES:
+            match = pattern.match(text)
+            if match is None:
+                continue
+            with self.condition:
+                if kind in ("waiting", "round"):
+                    # A new attempt supersedes the in-progress fields only. The
+                    # last final result and tunnel counters stay for diagnosis.
+                    for name in _ATTEMPT_FIELDS:
+                        self.link.pop(name, None)
+                if kind == "waiting":
+                    self.link["room"] = match.group("room")
+                elif kind == "round":
+                    self.link.update(round=int(match.group("round")),
+                                     samples=[value.strip() for value in match.group("samples").split(",")
+                                              if value.strip()],
+                                     label=match.group("label"), strategy=match.group("strategy"),
+                                     advertised=match.group("advertised"), sockets=int(match.group("sockets")))
+                elif kind == "verified":
+                    self.link.update(round=int(match.group("round")), local=match.group("local"),
+                                     remote=match.group("remote"), round_trips=int(match.group("round_trips")))
+                elif kind == "result":
+                    remote = match.group("remote")
+                    self.link.update(direct=match.group("result") == "DIRECT_OK", pongs=int(match.group("pongs")),
+                                     remote=None if remote == "none" else remote,
+                                     mean_rtt_ms=float(match.group("rtt")))
+                elif kind == "ready":
+                    self.link["mutual_tls"] = match.group("mutual") == "true"
+                else:
+                    self.link.update(tunnel_sent=int(match.group("sent")),
+                                     tunnel_received=int(match.group("received")),
+                                     retransmissions=int(match.group("retransmissions")))
+            return
+
+    def snapshot(self) -> Dict[str, Any]:
+        """Return the current link facts for the local browser."""
+        with self.condition:
+            endpoint = self.peers.get("nas")
+            if self.closed.is_set():
+                state = "stopped"
+            elif self.process is None or not self.started:
+                state = "starting"
+            elif endpoint is not None:
+                state = "ready"
+            else:
+                state = "waiting"
+            value = dict(self.link)
+            value.update(state=state, endpoint=endpoint, retries=self.retries)
+            return value
 
     def _monitor(self) -> None:
         delay = 1.0
@@ -179,7 +250,13 @@ class ServiceProcess:
                             self.started = True
                         elif event == "peer_ready":
                             self.peers[value["name"]] = value["endpoint"]
-                        elif event in ("peer_retry", "peer_removed", "peer_starting"):
+                        elif event == "peer_retry":
+                            self.peers.pop(value.get("name"), None)
+                            self.retries += 1
+                            retry_seconds = value.get("retry_seconds")
+                            if isinstance(retry_seconds, (int, float)) and not isinstance(retry_seconds, bool):
+                                self.link["retry_seconds"] = retry_seconds
+                        elif event in ("peer_removed", "peer_starting"):
                             self.peers.pop(value.get("name"), None)
                         request_id = value.get("id")
                         if request_id in self.responses:
@@ -378,6 +455,7 @@ class ClientTunnel:
         self.program = program or (Path(configured_program).expanduser().resolve() if configured_program else
                                    Path(__file__).resolve().parents[2] / "third_party" / "nathole" / "nat4_tunnel.py")
         self.service: Optional[ServiceProcess] = None
+        self.room: Optional[str] = None
         self.profile_lock: Any = None
         self.closed = threading.Event()
         self.lock = threading.Lock()
@@ -431,6 +509,7 @@ class ClientTunnel:
             profile = {"id": profile["id"], "room": registered["room"], "pending": False}
             write_private(profile_file, json.dumps(profile))
             remove_private_tree(folder / "nas", folder)
+        self.room = profile["room"]
         config_file = folder / ("session-" + secrets.token_hex(8) + ".json")
         configuration = {"version": 1, "peers": [{"name": "nas", "role": "connect",
                          "server": self.info["coordinator"], "room": profile["room"], "id": "client",
@@ -443,6 +522,16 @@ class ClientTunnel:
             self.service = None
             config_file.unlink()
             raise
+
+    def link_status(self) -> Dict[str, Any]:
+        """Describe the current tunnel for the local browser without credentials."""
+        status: Dict[str, Any] = {"coordinator": self.info.get("coordinator"),
+                                  "nas_id": self.info.get("server_id"), "room": self.room}
+        if self.service is None:
+            status["state"] = "idle"
+        else:
+            status.update(self.service.snapshot())
+        return status
 
     def endpoint(self, cancel: threading.Event) -> Any:
         from .client import ApiClient

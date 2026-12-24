@@ -225,6 +225,8 @@ Select regular files in directory listings or search results, then click **Downl
 
 The **Downloads** table in the **Transfers** drawer has one row per file, showing its status, progress, byte counts, average transfer speed, and cancel or retry action. The stages distinguish downloading from the NAS through S3, verification, and sending to the browser. Refreshing or navigating the local page restores the queue. The final **Sent to browser** status means the local service finished sending the file; check the browser's download list for its final save status. Saving follows your browser's download-directory and prompt settings. If it blocks automatic or multiple downloads, allow them for this local page or click **Save file**.
 
+Downloads that use nathole show an extra **Details** button in the actions column. It expands a panel below the row with the tunnel state, coordinator, room, NAS identity, local endpoint, peer address, mean round-trip time, verified round trips, last hole-punching result, round and strategy, the public mappings seen by the coordinator, retry count, mutual TLS, and the byte and retransmission counters of the last tunnel. The panel shows only these structured fields; it never displays raw log text, key paths, or credentials.
+
 File concurrency defaults to **1**, configurable from 1 to 8 in the local `config/client.env`:
 
 ```dotenv

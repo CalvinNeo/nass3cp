@@ -242,6 +242,37 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(safe_filename("/share/\udcff.txt"), "_.txt")
         self.assertLessEqual(len(safe_filename("/share/" + "中" * 200 + ".txt").encode("utf-8")), 240)
 
+    def test_nathole_download_exposes_link_status_and_s3_does_not(self):
+        link = {"state": "ready", "coordinator": "127.0.0.1:40000", "endpoint": "127.0.0.1:5000"}
+
+        class FakeDirect:
+            def download(self, path, destination, progress, cancel):
+                payload = b"nathole"
+                Path(destination).write_bytes(payload)
+                progress("download via nathole", len(payload), len(payload))
+                progress("verify download", len(payload), len(payload))
+
+            def link_status(self):
+                return link
+
+        class BrokenDirect(FakeDirect):
+            def link_status(self):
+                raise RuntimeError("unavailable")
+
+        manager = self.manager(direct_transfers=FakeDirect(), transports=("s3", "nathole"))
+        manager.enqueue({"paths": ["/share/second.bin"], "transport": "nathole"})
+        item = self.item_with_status(manager, 0, "ready")
+        self.assertEqual(item["transport"], "nathole")
+        self.assertEqual(item["link"], link)
+        self.assertEqual(self.save(manager, item), b"nathole")
+        manager.enqueue({"paths": ["/share/报告.txt"]})
+        s3_item = self.item_with_status(manager, 1, "ready")
+        self.assertNotIn("link", s3_item)
+        self.save(manager, s3_item)
+        broken = self.manager(direct_transfers=BrokenDirect(), transports=("s3", "nathole"))
+        broken.enqueue({"paths": ["/share/empty.txt"], "transport": "nathole"})
+        self.assertNotIn("link", self.item_with_status(broken, 0, "ready"))
+
     def test_callback_can_cancel_before_first_chunk_without_leaking_temp_handle(self):
         api = BrowserDownloadApi(self.contents)
 

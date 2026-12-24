@@ -143,6 +143,11 @@ class DirectTransfers:
         self.tunnel = tunnel
         self.lock = threading.Lock()
 
+    def link_status(self):
+        """Return the tunnel description when the tunnel provides one."""
+        getter = getattr(self.tunnel, "link_status", None)
+        return getter() if callable(getter) else None
+
     @contextmanager
     def _connection(self, cancel, cancelled, progress):
         progress("waiting for nathole", 0, 0)

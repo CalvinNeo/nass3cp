@@ -99,6 +99,68 @@ class DisabledNatholeTests(unittest.TestCase):
             spawn.assert_not_called()
 
 
+class LinkStatusTests(unittest.TestCase):
+    LINES = (
+        "[client] waiting for the second peer in room nass3cp-aaaa-bbbb",
+        "[client] round=1 samples=[203.0.113.5:41000, 203.0.113.5:41001, 203.0.113.5:41002] "
+        "sequential-hypothesis strategy=predict advertised=203.0.113.5:41003 sockets=1",
+        "[client] VERIFIED round=1 local=0.0.0.0:53000 remote=198.51.100.7:52000 payload=hello-from-client round_trips=3",
+        "[client] DIRECT_OK pongs=3 remote=198.51.100.7:52000 mean_rtt_ms=12.345",
+        "[tunnel] TUNNEL_READY listen=127.0.0.1:5000 mutual_TLS=true",
+        "[tunnel] closed sent_bytes=1024 received_bytes=2048 retransmissions=7",
+    )
+
+    def test_worker_log_lines_become_a_structured_link_snapshot(self):
+        service = ServiceProcess(PROGRAM, Path("unused.json"))
+        for line in self.LINES:
+            service._observe(line)
+        service._observe("2026-01-01 unrelated daemon line with a path /home/user/keys")
+        snapshot = service.snapshot()
+        self.assertEqual(snapshot["state"], "starting")
+        self.assertEqual(snapshot["room"], "nass3cp-aaaa-bbbb")
+        self.assertEqual(snapshot["samples"], ["203.0.113.5:41000", "203.0.113.5:41001", "203.0.113.5:41002"])
+        self.assertEqual((snapshot["round"], snapshot["strategy"], snapshot["label"]),
+                         (1, "predict", "sequential-hypothesis"))
+        self.assertEqual((snapshot["advertised"], snapshot["sockets"]), ("203.0.113.5:41003", 1))
+        self.assertEqual((snapshot["local"], snapshot["remote"], snapshot["round_trips"]),
+                         ("0.0.0.0:53000", "198.51.100.7:52000", 3))
+        self.assertIs(snapshot["direct"], True)
+        self.assertEqual((snapshot["pongs"], snapshot["mean_rtt_ms"]), (3, 12.345))
+        self.assertIs(snapshot["mutual_tls"], True)
+        self.assertEqual((snapshot["tunnel_sent"], snapshot["tunnel_received"], snapshot["retransmissions"]),
+                         (1024, 2048, 7))
+        self.assertEqual((snapshot["endpoint"], snapshot["retries"]), (None, 0))
+        self.assertNotIn("unrelated", json.dumps(snapshot))
+        with service.condition:
+            service.process = object()
+            service.started = True
+            service.peers["nas"] = "127.0.0.1:5000"
+        self.assertEqual(service.snapshot()["state"], "ready")
+        self.assertEqual(service.snapshot()["endpoint"], "127.0.0.1:5000")
+
+    def test_failed_attempt_and_new_round_reset_only_in_progress_fields(self):
+        service = ServiceProcess(PROGRAM, Path("unused.json"))
+        for line in self.LINES:
+            service._observe(line)
+        service._observe("[client] NO_DIRECT_PATH pongs=0 remote=none mean_rtt_ms=0.000")
+        service._observe("[client] waiting for the second peer in room nass3cp-aaaa-bbbb")
+        service._observe("[client] round=2 samples=[203.0.113.5:42000, 203.0.113.5:42001, 203.0.113.5:42002] "
+                         "irregular-next-port-guess strategy=predict advertised=203.0.113.5:42003 sockets=1")
+        snapshot = service.snapshot()
+        self.assertIs(snapshot["direct"], False)
+        self.assertIsNone(snapshot["remote"])
+        self.assertEqual(snapshot["round"], 2)
+        self.assertNotIn("round_trips", snapshot)
+        self.assertNotIn("local", snapshot)
+        self.assertEqual(snapshot["tunnel_sent"], 1024)
+
+    def test_client_tunnel_reports_idle_before_any_connection(self):
+        tunnel = ClientTunnel(Mock(), {"server_id": "a" * 32, "coordinator": "127.0.0.1:40000"})
+        self.assertEqual(tunnel.link_status(), {"coordinator": "127.0.0.1:40000", "nas_id": "a" * 32,
+                                                "room": None, "state": "idle"})
+        self.assertIsNone(DirectTransfers(SimpleNamespace(endpoint=lambda _: None)).link_status())
+
+
 class DirectFileTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="nass3cp-direct-test-")
@@ -343,7 +405,18 @@ class NatholeIntegrationTests(unittest.TestCase):
                             "paths": ["测试.bin"], "transport": "nathole"}, "download")
                         self.assertEqual(code, 202)
                         download_id = json.loads(data)["enqueued_ids"][0]
-                        self.assertEqual(wait_item("downloads", download_id, "ready")["transport"], "nathole")
+                        ready = wait_item("downloads", download_id, "ready")
+                        self.assertEqual(ready["transport"], "nathole")
+                        link = ready["link"]
+                        self.assertEqual(link["state"], "ready")
+                        self.assertEqual(link["coordinator"], n.addr_text(coordinator.address))
+                        self.assertTrue(link["room"].startswith("nass3cp-"))
+                        self.assertTrue(link["endpoint"].startswith("127.0.0.1:"))
+                        self.assertIs(link["direct"], True)
+                        self.assertIs(link["mutual_tls"], True)
+                        self.assertEqual(link["round_trips"], 3)
+                        self.assertEqual(link["strategy"], "predict")
+                        self.assertEqual(len(link["samples"]), 3)
                         code, _, data = request("GET", "/api/downloads/" + download_id + "/file")
                         self.assertEqual((code, data), (200, payload))
                         self.assertEqual(len(list(app.nathole.peer_directory.iterdir())), 1)

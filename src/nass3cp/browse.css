@@ -149,6 +149,10 @@ tr:hover .file-select, .file-select:checked, .file-select:focus-visible { opacit
 .download-meter progress { display: block; width: 100%; max-width: 220px; height: 5px; margin-bottom: 6px; accent-color: var(--accent); }
 .download-bytes { font-size: 10px; font-variant-numeric: tabular-nums; color: #969ba5; }
 .download-actions > :not([hidden]) + :not([hidden]) { margin-left: 6px; }
+.download-link td { background: #fafafb; }
+.link-details { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 4px 14px; margin: 0; font-size: 10px; }
+.link-details dt { color: #8a8e98; }
+.link-details dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .download-hint { padding: 10px 14px; margin: 0; }
 @media (max-width: 1000px) {
   .browser-window { grid-template-columns: 180px minmax(0, 1fr); }

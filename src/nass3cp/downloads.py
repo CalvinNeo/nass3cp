@@ -103,13 +103,21 @@ class DownloadManager:
 
     def _snapshot(self, item: _Item) -> Dict[str, Any]:
         elapsed = time.monotonic() - item.started if item.started is not None else 0
-        return {
+        value = {
             "id": item.id, "path": item.path, "name": item.name, "status": item.status,
             "phase": item.phase, "size": item.total, "received": item.received,
             "sent": item.sent, "error": item.error,
             "transport": item.transport,
             "bytes_per_second": int(item.received / elapsed) if elapsed > 0 else 0,
         }
+        if item.transport == "nathole" and self.direct_transfers is not None:
+            try:
+                link = self.direct_transfers.link_status()
+            except Exception:
+                link = None
+            if isinstance(link, dict):
+                value["link"] = link
+        return value
 
     def state(self) -> Dict[str, Any]:
         with self._condition:
