@@ -72,8 +72,9 @@ class UploadManager:
         self.direct_transfers, self.transports = direct_transfers, transports
         self._condition = threading.Condition(threading.RLock())
         self._items = OrderedDict()  # type: OrderedDict
-        self._active: Optional[_Item] = None
-        self._worker_thread: Optional[threading.Thread] = None
+        # One active file per transfer method, so an S3 upload never waits for a nathole upload.
+        self._active = {transport: None for transport in transports}  # type: Dict[str, Optional[_Item]]
+        self._worker_threads = {}  # type: Dict[str, threading.Thread]
         self._closed = False
 
     def state(self) -> Dict[str, Any]:
@@ -93,7 +94,9 @@ class UploadManager:
                     if link is not None:
                         value["link"] = link
                 items.append(value)
-            return {"items": items, "concurrency": 1, "busy": self._active is not None}
+            busy = {transport: item is not None for transport, item in self._active.items()}
+            return {"items": items, "concurrency": 1, "busy": any(busy.values()),
+                    "busy_transports": busy}
 
     def enqueue(self, body: Mapping[str, Any]) -> Dict[str, Any]:
         transport = body.get("transport", self.transports[0])
@@ -166,7 +169,8 @@ class UploadManager:
         with self._condition:
             item.status, item.phase, item.error = status, phase, error
             item.finished = time.monotonic()
-            self._active = None
+            if self._active.get(item.transport) is item:
+                self._active[item.transport] = None
             self._condition.notify_all()
 
     def receive(self, identifier: str, stream: BinaryIO, length: int) -> Dict[str, Any]:
@@ -178,9 +182,10 @@ class UploadManager:
                 raise UploadError(409, "This upload is no longer waiting for a file.")
             if length != item.size:
                 raise UploadError(400, "File length does not match the queued file.")
-            if self._active is not None:
-                raise UploadError(409, "Another file is being uploaded. Wait for it to finish.")
-            self._active = item
+            if self._active.get(item.transport) is not None:
+                raise UploadError(409, "Another file is being uploaded with this transfer method. "
+                                      "Wait for it to finish.")
+            self._active[item.transport] = item
             item.status, item.phase = "receiving", "Receiving local file"
         directory = None
         handed_off = False
@@ -214,9 +219,10 @@ class UploadManager:
                 self._check_cancelled(item)
                 item.directory = directory
                 item.status, item.phase = "queued", "Queued for NAS"
-                if self._worker_thread is None:
-                    self._worker_thread = threading.Thread(target=self._worker, daemon=True)
-                    self._worker_thread.start()
+                if item.transport not in self._worker_threads:
+                    self._worker_threads[item.transport] = threading.Thread(
+                        target=self._worker, args=(item.transport,), daemon=True)
+                    self._worker_threads[item.transport].start()
                 handed_off = True
                 self._condition.notify_all()
             return self.state()
@@ -236,14 +242,16 @@ class UploadManager:
                     else:
                         self._finish(item, "failed", "Failed", failure)
 
-    def _worker(self) -> None:
+    def _worker(self, transport: str) -> None:
         while True:
             with self._condition:
-                while self._active is None or self._active.directory is None:
+                while True:
+                    item = self._active.get(transport)
                     if self._closed:
                         return
+                    if item is not None and item.directory is not None:
+                        break
                     self._condition.wait()
-                item = self._active
             self._transfer(item)
 
     def _transfer(self, item: _Item) -> None:
@@ -321,7 +329,7 @@ class UploadManager:
             for identifier in self._items:
                 self.cancel(identifier)
             self._condition.notify_all()
-            while self._active is not None:
+            while any(item is not None for item in self._active.values()):
                 self._condition.wait(timeout=0.5)
-        if self._worker_thread is not None:
-            self._worker_thread.join()
+        for thread in self._worker_threads.values():
+            thread.join()

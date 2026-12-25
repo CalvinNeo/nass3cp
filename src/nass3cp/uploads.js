@@ -17,7 +17,7 @@
   const localFiles = new Map();
   const cancelling = new Set();
   let state = {items: [], busy: false};
-  let sending = null;
+  const sending = new Map();
   let submitting = false;
   let timer;
   let generation = 0;
@@ -84,7 +84,9 @@
       cancelling.add(item.id);
       try {
         await request("/api/uploads/" + item.id + "/cancel", {});
-        if (sending && sending.id === item.id) sending.xhr.abort();
+        for (const entry of sending.values()) {
+          if (entry.id === item.id) entry.xhr.abort();
+        }
         localFiles.delete(item.id);
         refresh();
       } catch (problem) { showError(problem.message); cancel.disabled = false; }
@@ -235,7 +237,7 @@
     panel.dataset.pending = pending;
     panel.dataset.attention = data.items.some(item => item.status === "failed");
     document.dispatchEvent(new Event("nass3cp:transfers-changed"));
-    summary.textContent = pending + " pending · " + completed + " uploaded · One file at a time";
+    summary.textContent = pending + " pending · " + completed + " uploaded · One file at a time per method";
     const ids = new Set(data.items.map(item => item.id));
     for (const [id, view] of views) {
       if (!ids.has(id)) {
@@ -290,19 +292,16 @@
     showError("");
     refresh();
   }
-  function pump() {
-    if (sending || state.busy) return;
-    const item = state.items.find(value => value.status === "waiting" && localFiles.has(value.id) && !cancelling.has(value.id));
-    if (!item) return;
+  function sendFile(item, transport) {
     const xhr = new XMLHttpRequest();
-    sending = {id: item.id, xhr};
+    sending.set(transport, {id: item.id, xhr});
     xhr.open("PUT", "/api/uploads/" + item.id + "/file");
     xhr.setRequestHeader("Content-Type", "application/octet-stream");
     xhr.setRequestHeader("X-Nass3cp-Request", "upload");
     // Sending a File streams it through the browser without reading it into JS memory.
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) return;
-      if (xhr.status === 409) return; // Another tab may have claimed the single slot.
+      if (xhr.status === 409) return; // Another tab may have claimed this transfer method's slot.
       let message = "Local file transfer failed. Select the file again to retry.";
       try { message = JSON.parse(xhr.responseText).error || message; } catch (_) { /* Plain HTTP error. */ }
       showError(message);
@@ -312,8 +311,23 @@
       if (!cancelling.has(item.id)) showError("Local file transfer was interrupted. Select the file again to retry.");
       localFiles.delete(item.id);
     };
-    xhr.onloadend = () => { sending = null; refresh(); };
+    xhr.onloadend = () => {
+      const current = sending.get(transport);
+      if (current && current.xhr === xhr) sending.delete(transport);
+      refresh();
+    };
     xhr.send(localFiles.get(item.id));
+  }
+  function pump() {
+    // Each transfer method owns one slot, so an S3 file never waits for a nathole file.
+    const busy = state.busy_transports || {};
+    const methods = new Set(state.items.map(item => item.transport));
+    for (const transport of methods) {
+      if (sending.has(transport) || busy[transport]) continue;
+      const item = state.items.find(value => value.transport === transport && value.status === "waiting" &&
+        localFiles.has(value.id) && !cancelling.has(value.id));
+      if (item) sendFile(item, transport);
+    }
   }
   async function poll(version) {
     try {
@@ -351,7 +365,7 @@
     finally { submitting = false; updateSelection(); }
   });
   window.addEventListener("beforeunload", event => {
-    if (sending || state.items.some(item => item.status === "waiting" && localFiles.has(item.id))) {
+    if (sending.size || state.items.some(item => item.status === "waiting" && localFiles.has(item.id))) {
       event.preventDefault();
       event.returnValue = "";
     }

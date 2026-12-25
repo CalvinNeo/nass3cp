@@ -307,6 +307,50 @@ class UploadTests(unittest.TestCase):
         broken.receive(identifier, io.BytesIO(b"x"), 1)
         self.assertNotIn("link", self.wait_for(broken, identifier, "complete"))
 
+    def test_s3_and_nathole_uploads_use_independent_slots(self):
+        entered, release = threading.Event(), threading.Event()
+        finished = []
+
+        class BlockingDirect:
+            def upload(self, source, path, mtime_ns, progress, cancel):
+                size = Path(source).stat().st_size
+                progress("waiting for nathole", 0, 0)
+                entered.set()
+                if not release.wait(4):
+                    raise AssertionError("the blocked nathole upload was never released")
+                progress("upload via nathole", size, size)
+                finished.append(path)
+
+            def link_status(self):
+                return {"state": "ready"}
+
+        manager = UploadManager(self.factory, direct_transfers=BlockingDirect(),
+                                transports=("s3", "nathole"))
+        self.managers.append(manager)
+        direct = manager.enqueue({"path": "/share", "transport": "nathole", "files": [
+            {"name": "direct.bin", "size": 8, "mtime_ms": 1}]})["enqueued_ids"][0]
+        manager.receive(direct, io.BytesIO(b"nathole!"), 8)
+        self.assertTrue(entered.wait(3))
+        snapshot = manager.state()
+        self.assertTrue(snapshot["busy"])
+        self.assertEqual(snapshot["busy_transports"], {"s3": False, "nathole": True})
+        # A second file using the same method still waits for that method's slot.
+        second = manager.enqueue({"path": "/share", "transport": "nathole", "files": [
+            {"name": "direct2.bin", "size": 1, "mtime_ms": 1}]})["enqueued_ids"][0]
+        with self.assertRaises(UploadError) as caught:
+            manager.receive(second, io.BytesIO(b"x"), 1)
+        self.assertEqual(caught.exception.status, 409)
+        # An S3 file uses its own slot and completes while nathole is still busy.
+        s3 = manager.enqueue({"path": "/share", "transport": "s3", "files": [
+            {"name": "s3.bin", "size": 1, "mtime_ms": 1}]})["enqueued_ids"][0]
+        manager.receive(s3, io.BytesIO(b"x"), 1)
+        self.wait_for(manager, s3, "complete")
+        self.assertEqual(self.saved["/share/s3.bin"], b"x")
+        self.assertEqual(len(list(Path(self.staging.name).iterdir())), 1)
+        release.set()
+        self.wait_for(manager, direct, "complete")
+        self.assertEqual(finished, ["/share/direct.bin"])
+
     def test_progress_callback_cancellation_before_commit_cannot_save_on_nas(self):
         api = self.factory()
         event = threading.Event()

@@ -373,7 +373,8 @@ class ServerTunnels:
         if len(peers) > 32:
             raise ConfigError("at most 32 nathole peers are supported")
         for peer in peers:
-            peer.update(role="serve", server=self.config.server, id="nas", target=self.target)
+            # rate_kib 0 asks the tunnel worker for no pacing cap on this side either.
+            peer.update(role="serve", server=self.config.server, id="nas", target=self.target, rate_kib=0)
         return {"version": 1, "peers": peers}
 
     def room(self, identifier: str) -> str:
@@ -516,9 +517,10 @@ class ClientTunnel:
             remove_private_tree(folder / "nas", folder)
         self.room = profile["room"]
         config_file = folder / ("session-" + secrets.token_hex(8) + ".json")
+        # rate_kib 0 asks the tunnel worker for no pacing cap; its congestion window still bounds it.
         configuration = {"version": 1, "peers": [{"name": "nas", "role": "connect",
                          "server": self.info["coordinator"], "room": profile["room"], "id": "client",
-                         "keys": str(keys), "listen": "127.0.0.1:0"}]}
+                         "keys": str(keys), "listen": "127.0.0.1:0", "rate_kib": 0}]}
         write_private(config_file, json.dumps(configuration))
         self.service = ServiceProcess(self.program, config_file)
         try:
