@@ -22,6 +22,7 @@
   let timer;
   let generation = 0;
   let pollError = "";
+  let pending = null; // folder and transport for a file that must be chosen again
   document.getElementById("upload-refresh").href = "/?path=" + encodeURIComponent(folder);
 
   function showError(message, reveal = true) {
@@ -97,7 +98,12 @@
     retry.textContent = "Retry";
     retry.addEventListener("click", async () => {
       const file = localFiles.get(item.id);
+      const destination = item.path.slice(0, item.path.lastIndexOf("/")) || "/";
       if (!file) {
+        // Keep the destination and method, so the chosen file resumes the same transfer.
+        pending = {folder: destination, transport: item.transport};
+        const choice = document.getElementById("upload-transport");
+        if (choice) choice.value = item.transport;
         document.getElementById("transfers-dialog").close();
         document.getElementById("upload-tools").open = true;
         chooser.click();
@@ -105,7 +111,7 @@
       }
       retry.disabled = true;
       try {
-        await queue([file], item.path.slice(0, item.path.lastIndexOf("/")) || "/", item.transport);
+        await queue([file], destination, item.transport);
         localFiles.delete(item.id);
       } catch (problem) { showError(problem.message); }
       finally { retry.disabled = false; }
@@ -272,7 +278,8 @@
       view.cancel.hidden = terminal.has(item.status);
       view.cancel.disabled = item.status === "cancelling" || cancelling.has(item.id);
       view.retry.hidden = !["failed", "cancelled"].includes(item.status);
-      view.retry.textContent = localFiles.has(item.id) ? "Retry" : "Choose again";
+      view.retry.textContent = item.transport === "nathole" ? "Resume again" :
+        (localFiles.has(item.id) ? "Retry" : "Choose again");
       if (item.status === "complete") localFiles.delete(item.id);
       view.item = item;
       updateLink(view, item);
@@ -357,7 +364,9 @@
     submitting = true;
     updateSelection();
     try {
-      await queue([...chooser.files], folder);
+      const target = pending || {folder, transport: undefined};
+      pending = null;
+      await queue([...chooser.files], target.folder, target.transport);
       chooser.value = "";
       document.getElementById("upload-tools").open = false;
       document.dispatchEvent(new Event("nass3cp:show-transfers"));

@@ -19,7 +19,7 @@ from urllib.parse import urlencode, urlsplit
 from nass3cp.browse import BrowserServer
 from nass3cp.client import ApiClient
 from nass3cp.config import NatholeConfig, S3Config, ServerConfig, load_server_config
-from nass3cp.direct import DirectTransfers
+from nass3cp.direct import DirectTransfers, resume_key
 from nass3cp.downloads import DownloadError, DownloadManager
 from nass3cp.errors import ConfigError, DownloadCancelled, Nass3cpError, ProtocolError
 from nass3cp.nathole import ClientTunnel, ServerTunnels, ServiceProcess
@@ -239,6 +239,87 @@ class DirectFileTests(unittest.TestCase):
         connection.close()
         self.assertFalse((self.config.allowed_roots[0] / "incomplete.txt").exists())
         self.assertFalse(list(self.config.allowed_roots[0].glob(".nass3cp-direct-*.part")))
+
+    def resume_request(self, method, path, key):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+        try:
+            connection.request(method, "/v1/files/resume?" + urlencode({"path": path, "key": key}),
+                               headers={"Authorization": "Bearer test-password"})
+            response = connection.getresponse()
+            return response.status, json.loads(response.read() or b"{}")
+        finally:
+            connection.close()
+
+    def resume_put(self, path, key, offset, declared, sent, digest, mtime_ns=0):
+        """Send a resumable upload that declares `declared` bytes but only sends `sent`."""
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
+        connection.putrequest("PUT", "/v1/files?" + urlencode({"path": path}))
+        connection.putheader("Authorization", "Bearer test-password")
+        connection.putheader("Content-Length", str(declared))
+        connection.putheader("X-Nass3cp-SHA256", digest)
+        connection.putheader("X-Nass3cp-Mtime-Ns", str(mtime_ns))
+        connection.putheader("X-Nass3cp-Resume-Key", key)
+        connection.putheader("X-Nass3cp-Resume-Offset", str(offset))
+        connection.endheaders()
+        connection.send(sent)
+        connection.sock.shutdown(1)
+        response = connection.getresponse()
+        status = response.status
+        response.read()
+        connection.close()
+        return status
+
+    def test_interrupted_resumable_upload_keeps_the_part_and_resumes(self):
+        payload = bytes(range(256)) * 4096
+        source = self.base / "resume-source.bin"
+        source.write_bytes(payload)
+        digest = hashlib.sha256(payload).hexdigest()
+        name = "resume.bin"
+        key = resume_key(name, len(payload), 123456789000, digest)
+        half = len(payload) // 2
+        self.assertEqual(self.resume_put(name, key, 0, len(payload), payload[:half], digest, 123456789000), 400)
+        self.assertFalse((self.config.allowed_roots[0] / name).exists())
+        status, record = self.resume_request("GET", name, key)
+        self.assertEqual(status, 200)
+        self.assertEqual(record["offset"], half)
+        seen = []
+        self.direct.upload(str(source), name, 123456789000,
+                           lambda label, done, total: seen.append((label, done)), threading.Event())
+        self.assertEqual((self.config.allowed_roots[0] / name).read_bytes(), payload)
+        uploads = [done for label, done in seen if label == "upload via nathole"]
+        self.assertTrue(uploads and uploads[0] > half)
+        self.assertEqual(self.resume_request("GET", name, key)[1], {"offset": 0})
+        self.assertFalse(list(self.config.allowed_roots[0].glob(".nass3cp-direct-*")))
+
+    def test_resume_metadata_mismatch_discards_the_stored_part(self):
+        payload = b"x" * 4096
+        digest = hashlib.sha256(payload).hexdigest()
+        key = "b" * 32
+        self.assertEqual(self.resume_put("mismatch.bin", key, 0, len(payload), payload[:2048], digest, 5), 400)
+        self.assertEqual(self.resume_request("GET", "mismatch.bin", key)[1]["offset"], 2048)
+        self.assertEqual(self.resume_put("mismatch.bin", key, 2048, len(payload) - 2048, payload[2048:],
+                                         hashlib.sha256(b"other").hexdigest(), 5), 409)
+        self.assertEqual(self.resume_request("GET", "mismatch.bin", key)[1], {"offset": 0})
+        self.assertFalse(list(self.config.allowed_roots[0].glob(".nass3cp-direct-*")))
+
+    def test_resume_state_is_zero_without_a_part_and_discard_removes_it(self):
+        self.assertEqual(self.resume_request("GET", "nothing.bin", "c" * 32), (200, {"offset": 0}))
+        payload = b"y" * 1024
+        digest = hashlib.sha256(payload).hexdigest()
+        key = "d" * 32
+        self.assertEqual(self.resume_put("discard.bin", key, 0, len(payload), payload[:512], digest, 1), 400)
+        self.assertEqual(self.resume_request("GET", "discard.bin", key)[1]["offset"], 512)
+        self.assertEqual(self.resume_request("DELETE", "discard.bin", key)[0], 200)
+        self.assertEqual(self.resume_request("GET", "discard.bin", key)[1], {"offset": 0})
+        self.assertFalse(list(self.config.allowed_roots[0].glob(".nass3cp-direct-*")))
+
+    def test_client_uploads_the_whole_file_when_the_nas_cannot_resume(self):
+        payload = b"z" * 2048
+        source = self.base / "legacy.bin"
+        source.write_bytes(payload)
+        with patch.object(DirectTransfers, "_probe_resume", return_value=None):
+            self.direct.upload(str(source), "legacy.bin", 1, lambda *args: None, threading.Event())
+        self.assertEqual((self.config.allowed_roots[0] / "legacy.bin").read_bytes(), payload)
 
     def test_cancelled_download_removes_partial_but_existing_destination_is_kept(self):
         payload = b"a" * (256 * 1024)

@@ -1763,6 +1763,12 @@ class RequestHandler(BaseHTTPRequestHandler):
                     value["nathole"] = self.app.nathole.info()
                 self._send_json(HTTPStatus.OK, value)
                 return
+            if parsed.path == "/v1/files/resume":
+                if self.app.nathole is None:
+                    raise ApiError(404, "not_found", "endpoint not found")
+                from .direct import resume_state
+                resume_state(self)
+                return
             if parsed.path == "/v1/files":
                 if self.app.nathole is None:
                     raise ApiError(404, "not_found", "endpoint not found")
@@ -1917,6 +1923,22 @@ class RequestHandler(BaseHTTPRequestHandler):
             pass
         except (OSError, ValueError):
             self._error(ApiError(400, "upload_failed", "could not receive or save the file"))
+
+    def do_DELETE(self) -> None:
+        self.close_connection = True
+        if not self._authorize():
+            return
+        try:
+            if self.app.nathole is None or urlsplit(self.path).path != "/v1/files/resume":
+                raise ApiError(404, "not_found", "endpoint not found")
+            from .direct import discard_resume
+            discard_resume(self)
+        except ApiError as exc:
+            self._error(exc)
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
+        except (OSError, ValueError):
+            self._error(ApiError(400, "upload_failed", "could not discard the partial upload"))
 
 
 def build_parser() -> argparse.ArgumentParser:

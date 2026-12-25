@@ -6,10 +6,12 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import stat
 import tempfile
 import threading
+import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import Request
@@ -78,6 +80,138 @@ def serve_download(handler):
         app.direct_lock.release()
 
 
+RESUME_KEY = re.compile(r"^[0-9a-f]{32}$")
+RESUME_TTL_SECONDS = 24 * 3600
+# Failures that leave a resumable partial file in place for a later attempt.
+RESUMABLE_ERRORS = ("incomplete_upload", "closing", "no_space")
+
+
+def resume_key(path, size, mtime_ns, digest):
+    """Derive the stable resume identifier for one file and destination."""
+    material = "nass3cp-direct-resume\0%s\0%d\0%d\0%s" % (path, size, mtime_ns, digest)
+    return hashlib.sha256(material.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+
+
+def _resume_paths(destination, key):
+    stem = destination.parent / (".nass3cp-direct-" + key)
+    return Path(str(stem) + ".part"), Path(str(stem) + ".json")
+
+
+def _read_resume_record(record_path):
+    try:
+        with record_path.open(encoding="utf-8") as handle:
+            value = json.loads(handle.read(65536))
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _write_resume_record(record_path, record):
+    temporary = record_path.with_name(record_path.name + "." + secrets.token_hex(8))
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            json.dump(record, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(temporary), str(record_path))
+    finally:
+        try:
+            temporary.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _discard_resume(destination, key):
+    for path in _resume_paths(destination, key):
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def _sweep_stale(directory, ttl):
+    """Remove resumable partials that no upload has touched within the TTL."""
+    cutoff = time.time() - ttl
+    try:
+        entries = list(os.scandir(str(directory)))
+    except OSError:
+        return
+    for entry in entries:
+        name = entry.name
+        if not name.startswith(".nass3cp-direct-") or not name.endswith(".json"):
+            continue
+        key = name[len(".nass3cp-direct-"):-len(".json")]
+        if not RESUME_KEY.fullmatch(key):
+            continue
+        record_path, part = Path(entry.path), Path(entry.path[:-len(".json")] + ".part")
+        try:
+            if record_path.stat().st_mtime >= cutoff:
+                continue
+            if part.exists() and part.stat().st_mtime >= cutoff:
+                continue
+        except OSError:
+            continue
+        for path in (part, record_path):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def _resume_query(handler):
+    from .server import ApiError
+    try:
+        query = parse_qs(urlsplit(handler.path).query, keep_blank_values=True, errors="surrogatepass",
+                         max_num_fields=4)
+    except ValueError as exc:
+        raise ApiError(400, "invalid_path", "invalid resume query") from exc
+    paths, keys = query.get("path", []), query.get("key", [])
+    if len(paths) != 1 or not paths[0] or len(paths[0]) > 8192:
+        raise ApiError(400, "invalid_path", "one file path is required")
+    if len(keys) != 1 or not RESUME_KEY.fullmatch(keys[0]):
+        raise ApiError(400, "invalid_resume", "one resume key is required")
+    return paths[0], keys[0]
+
+
+def resume_state(handler):
+    """Report how many bytes of one resumable upload the NAS already holds."""
+    from .server import ApiError
+    app = handler.app
+    requested, key = _resume_query(handler)
+    value = {"offset": 0}
+    try:
+        destination = app.resolve_remote(requested, write=True, overwrite=False)
+    except ApiError:
+        handler._send_json(200, value)
+        return
+    part, record_path = _resume_paths(destination, key)
+    record = _read_resume_record(record_path)
+    if record is not None and record.get("path") == destination.as_posix():
+        try:
+            stored = part.stat().st_size
+        except OSError:
+            stored = 0
+        size = record.get("size")
+        if isinstance(size, int) and not isinstance(size, bool) and 0 < stored <= size:
+            value = {"offset": stored, "size": size, "mtime_ns": record.get("mtime_ns"),
+                     "sha256": record.get("sha256")}
+    handler._send_json(200, value)
+
+
+def discard_resume(handler):
+    """Drop a stored partial upload that will not be resumed."""
+    from .server import ApiError
+    app = handler.app
+    requested, key = _resume_query(handler)
+    try:
+        destination = app.resolve_remote(requested, write=True, overwrite=False)
+    except ApiError:
+        handler._send_json(200, {"status": "discarded"})
+        return
+    _discard_resume(destination, key)
+    handler._send_json(200, {"status": "discarded"})
+
+
 def receive_upload(handler):
     from .server import ApiError
     app = handler.app
@@ -89,23 +223,71 @@ def receive_upload(handler):
     digest_header = handler.headers.get_all("X-Nass3cp-SHA256", [])
     if len(digest_header) != 1 or not re.fullmatch(r"[0-9a-f]{64}", digest_header[0]):
         raise ApiError(400, "invalid_digest", "a SHA-256 digest is required")
-    if length > app.config.max_file_size:
-        raise ApiError(413, "file_too_large", "file exceeds max_file_size")
     raw_mtime = handler.headers.get("X-Nass3cp-Mtime-Ns", "0")
     if not re.fullmatch(r"[0-9]{1,19}", raw_mtime) or int(raw_mtime) > 2**63 - 1:
         raise ApiError(400, "invalid_mtime", "invalid modification time")
+    # A resume key opts this upload into keeping its partial file between attempts.
+    raw_key = handler.headers.get("X-Nass3cp-Resume-Key")
+    offset = 0
+    if raw_key is not None:
+        raw_offset = handler.headers.get("X-Nass3cp-Resume-Offset", "0")
+        if not RESUME_KEY.fullmatch(raw_key) or not re.fullmatch(r"[0-9]{1,20}", raw_offset):
+            raise ApiError(400, "invalid_resume", "invalid resume key or offset")
+        offset = int(raw_offset)
+    total = offset + length
+    if total > app.config.max_file_size:
+        raise ApiError(413, "file_too_large", "file exceeds max_file_size")
     requested = _remote_path(handler)
     if not app.direct_lock.acquire(blocking=False):
         raise ApiError(409, "direct_busy", "another direct file transfer is in progress")
     temporary = None
+    record_path = None
+    keep = False
     try:
         destination = app.resolve_remote(requested, write=True, overwrite=False)
-        if shutil.disk_usage(str(destination.parent)).free < length:
-            raise ApiError(507, "no_space", "not enough free space on the NAS")
-        descriptor, name = tempfile.mkstemp(prefix=".nass3cp-direct-", suffix=".part", dir=str(destination.parent))
-        temporary = Path(name)
-        digest, remaining = hashlib.sha256(), length
-        with os.fdopen(descriptor, "wb") as output:
+        digest = hashlib.sha256()
+        if raw_key is not None:
+            part, record_path = _resume_paths(destination, raw_key)
+            _sweep_stale(destination.parent, RESUME_TTL_SECONDS)
+            if offset:
+                record = _read_resume_record(record_path)
+                if (record is None or record.get("path") != destination.as_posix()
+                        or record.get("size") != total or record.get("mtime_ns") != int(raw_mtime)
+                        or record.get("sha256") != digest_header[0]):
+                    _discard_resume(destination, raw_key)
+                    raise ApiError(409, "resume_mismatch", "the stored partial upload does not match this file")
+                try:
+                    if part.stat().st_size != offset:
+                        raise OSError("unexpected stored partial size")
+                    with part.open("rb") as stored:
+                        while True:
+                            data = stored.read(BLOCK)
+                            if not data:
+                                break
+                            digest.update(data)
+                except OSError as exc:
+                    _discard_resume(destination, raw_key)
+                    raise ApiError(409, "resume_mismatch", "the stored partial upload is unusable") from exc
+                handle = part.open("ab")
+            else:
+                _discard_resume(destination, raw_key)
+                handle = part.open("wb")
+            temporary = part
+        else:
+            if shutil.disk_usage(str(destination.parent)).free < length:
+                raise ApiError(507, "no_space", "not enough free space on the NAS")
+            descriptor, name = tempfile.mkstemp(prefix=".nass3cp-direct-", suffix=".part",
+                                                dir=str(destination.parent))
+            temporary = Path(name)
+            handle = os.fdopen(descriptor, "wb")
+        if raw_key is not None:
+            if shutil.disk_usage(str(destination.parent)).free < length:
+                raise ApiError(507, "no_space", "not enough free space on the NAS")
+            _write_resume_record(record_path, {"path": destination.as_posix(), "size": total,
+                                               "mtime_ns": int(raw_mtime), "sha256": digest_header[0],
+                                               "updated_at": time.time()})
+        remaining = length
+        with handle as output:
             while remaining:
                 if app._stop.is_set():
                     raise ApiError(503, "closing", "NAS service is closing")
@@ -128,20 +310,53 @@ def receive_upload(handler):
             os.link(str(temporary), str(destination))
         except FileExistsError as exc:
             raise ApiError(409, "destination_exists", "destination already exists") from exc
-        handler._send_json(201, {"status": "complete", "size": length, "sha256": digest.hexdigest()})
+        handler._send_json(201, {"status": "complete", "size": total, "sha256": digest.hexdigest()})
+    except ApiError as exc:
+        keep = raw_key is not None and exc.code in RESUMABLE_ERRORS
+        raise
+    except (OSError, ValueError):
+        keep = raw_key is not None
+        raise
     finally:
         if temporary is not None:
-            try:
-                temporary.unlink()
-            except FileNotFoundError:
-                pass
+            if keep and record_path is not None:
+                # An interrupted resumable upload stays available for a later attempt.
+                record = _read_resume_record(record_path)
+                if record is not None:
+                    record["updated_at"] = time.time()
+                    try:
+                        _write_resume_record(record_path, record)
+                    except OSError:
+                        pass
+            else:
+                try:
+                    temporary.unlink()
+                except FileNotFoundError:
+                    pass
+                if record_path is not None:
+                    try:
+                        record_path.unlink()
+                    except FileNotFoundError:
+                        pass
         app.direct_lock.release()
+
+
+def _error_detail(error):
+    """Read the code and message of a NAS error response, then close it."""
+    try:
+        value = json.loads(error.read(65536).decode("utf-8"))["error"]
+        return value.get("code"), value.get("message")
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None, None
+    finally:
+        error.close()
 
 
 class DirectTransfers:
     def __init__(self, tunnel):
         self.tunnel = tunnel
         self.lock = threading.Lock()
+        self._resume_keys = {}
 
     def link_status(self):
         """Return the tunnel description when the tunnel provides one."""
@@ -216,6 +431,37 @@ class DirectTransfers:
                             pass
                     raise
 
+    def _probe_resume(self, api, path, key):
+        """Return the stored partial-upload record, or None when the NAS cannot resume."""
+        url = api.base_url + "/v1/files/resume?" + urlencode({"path": path, "key": key}, errors="surrogatepass")
+        request = Request(url, headers={"Authorization": "Bearer " + api.password})
+        try:
+            with api.opener.open(request, timeout=30) as response:
+                value = json.loads(response.read(65537).decode("utf-8"))
+        except HTTPError as exc:
+            exc.close()
+            if exc.code == 404:
+                # An older NAS has no resume endpoint; upload the whole file instead.
+                return None
+            raise
+        return value if isinstance(value, dict) else None
+
+    def discard(self, path):
+        """Best-effort removal of the stored partial upload for one destination."""
+        key = self._resume_keys.pop(path, None)
+        if key is None:
+            return
+        try:
+            api = self.tunnel.endpoint(threading.Event())
+        except Exception:
+            return
+        try:
+            url = api.base_url + "/v1/files/resume?" + urlencode({"path": path, "key": key}, errors="surrogatepass")
+            request = Request(url, method="DELETE", headers={"Authorization": "Bearer " + api.password})
+            api.opener.open(request, timeout=30).close()
+        except Exception:
+            pass
+
     def upload(self, source, path, mtime_ns, progress, cancel):
         with self._connection(cancel, UploadCancelled, progress) as api:
             source = Path(source)
@@ -229,28 +475,59 @@ class DirectTransfers:
                     if not data:
                         break
                     digest.update(data)
-                handle.seek(0)
-                class Reader:
-                    sent = 0
+                expected = digest.hexdigest()
+                key = resume_key(path, size, mtime_ns, expected)
+                self._resume_keys[path] = key
+                record = self._probe_resume(api, path, key)
+                offset = 0
+                if record is not None and (record.get("size") == size and record.get("mtime_ns") == mtime_ns
+                                           and record.get("sha256") == expected):
+                    stored = record.get("offset")
+                    if isinstance(stored, int) and not isinstance(stored, bool) and 0 <= stored <= size:
+                        offset = stored
+                for attempt in range(2):
+                    handle.seek(offset)
 
-                    def read(self, amount=BLOCK):
+                    class Reader:
+                        def __init__(self, start):
+                            self.sent = start
+
+                        def read(self, amount=BLOCK):
+                            if cancel.is_set():
+                                raise UploadCancelled("Upload cancelled")
+                            value = handle.read(min(amount, BLOCK))
+                            self.sent += len(value)
+                            progress("upload via nathole", self.sent, size)
+                            return value
+
+                    headers = {
+                        "Authorization": "Bearer " + api.password,
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": str(size - offset),
+                        "X-Nass3cp-SHA256": expected,
+                        "X-Nass3cp-Mtime-Ns": str(mtime_ns),
+                    }
+                    if record is not None:
+                        headers["X-Nass3cp-Resume-Key"] = key
+                        headers["X-Nass3cp-Resume-Offset"] = str(offset)
+                    request = Request(api.base_url + "/v1/files?" + urlencode({"path": path}, errors="surrogatepass"),
+                                      method="PUT", data=Reader(offset), headers=headers)
+                    try:
+                        with api.opener.open(request, timeout=60) as response:
+                            value = json.loads(response.read(65537).decode("utf-8"))
+                    except HTTPError as exc:
+                        code, message = _error_detail(exc)
+                        if record is not None and offset and code == "resume_mismatch" and attempt == 0:
+                            # The NAS discarded an unusable partial file; start over once.
+                            offset = 0
+                            continue
                         if cancel.is_set():
-                            raise UploadCancelled("Upload cancelled")
-                        value = handle.read(min(amount, BLOCK))
-                        self.sent += len(value)
-                        progress("upload via nathole", self.sent, size)
-                        return value
-                request = Request(api.base_url + "/v1/files?" + urlencode({"path": path}, errors="surrogatepass"),
-                                  method="PUT", data=Reader(), headers={
-                                      "Authorization": "Bearer " + api.password,
-                                      "Content-Type": "application/octet-stream", "Content-Length": str(size),
-                                      "X-Nass3cp-SHA256": digest.hexdigest(),
-                                      "X-Nass3cp-Mtime-Ns": str(mtime_ns),
-                                  })
-                with api.opener.open(request, timeout=60) as response:
-                    value = json.loads(response.read(65537).decode("utf-8"))
+                            raise UploadCancelled("Transfer cancelled") from exc
+                        raise Nass3cpError("NAS refused the file transfer: %s"
+                                           % (message or "HTTP %d" % exc.code)) from exc
+                    break
                 if (value.get("status") != "complete" or value.get("size") != size
-                        or value.get("sha256") != digest.hexdigest()):
+                        or value.get("sha256") != expected):
                     raise Nass3cpError("NAS did not confirm the complete upload")
                 progress("upload verified", size, size)
 
