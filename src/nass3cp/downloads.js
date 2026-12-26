@@ -136,11 +136,12 @@
     });
     const retry = element("button", "secondary", actions);
     retry.type = "button";
-    retry.textContent = "Retry";
-    retry.setAttribute("aria-label", "Retry download of " + item.name);
+    retry.textContent = "Resume again";
+    retry.setAttribute("aria-label", "Resume download of " + item.name);
     retry.addEventListener("click", async () => {
       retry.disabled = true;
-      try { await mutate("/api/downloads", {paths: [item.path], transport: item.transport || "s3"}); }
+      // Resume this same entry instead of queueing a new download task.
+      try { await mutate("/api/downloads/" + item.id + "/resume", {}); }
       catch (problem) { showError(problem.message); }
       finally { retry.disabled = false; }
     });

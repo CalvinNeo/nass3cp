@@ -24,13 +24,14 @@ class BrowserUploadApi(PipelineUploadApi):
             return {"exists": True, "type": "directory"}
         return {"exists": path in self.owner.saved, "type": "file"}
 
-    def create_upload(self, path, size, mtime_ns, overwrite, inflight=None):
+    def create_upload(self, path, size, mtime_ns, overwrite, inflight=None, resume=False, resume_id=None):
         if path in self.owner.saved:
             raise ProtocolError("destination exists")
         if overwrite:
             raise AssertionError("browser uploads must preserve existing files")
         self.path, self.mtime_ns = path, mtime_ns
-        value = super().create_upload(path, size, mtime_ns, overwrite, inflight)
+        value = super().create_upload(path, size, mtime_ns, overwrite, inflight,
+                                      resume=resume, resume_id=resume_id)
         if self.owner.on_create:
             self.owner.on_create()
         return value

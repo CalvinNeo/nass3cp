@@ -1035,22 +1035,36 @@ def _resumable_upload(
     transfer_timeout: int,
     quiet: bool,
     requested_mtime_ns: int,
+    checkpoint_path: Optional[Path] = None,
+    resume_identity: Optional[Mapping[str, Any]] = None,
+    progress_callback: Optional[Callable[[str, int, int], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> None:
-    checkpoint_path = _resume_path(source, "upload")
+    if checkpoint_path is None:
+        checkpoint_path = _resume_path(source, "upload")
     checkpoint = _load_resume(checkpoint_path)
     expected_checkpoint = {
         "version": _RESUME_VERSION,
         "direction": "upload",
         "server": _resume_server(api),
-        "local_path": str(source.resolve()),
         "remote_path": remote_destination,
         "size": before.st_size,
-        "mtime_ns": before.st_mtime_ns,
         "destination_mtime_ns": requested_mtime_ns,
-        "device": before.st_dev,
-        "inode": before.st_ino,
         "overwrite": overwrite,
     }
+    if resume_identity is None:
+        # The default identity binds the checkpoint to this exact local file.
+        expected_checkpoint.update({
+            "local_path": str(source.resolve()),
+            "mtime_ns": before.st_mtime_ns,
+            "device": before.st_dev,
+            "inode": before.st_ino,
+        })
+    else:
+        # A caller that recreates the local file between attempts supplies a
+        # stable identity instead; completed blocks are still re-validated by
+        # digest against the current file before they are reused.
+        expected_checkpoint.update(dict(resume_identity))
     if checkpoint is not None:
         _require_resume_fields(checkpoint, checkpoint_path, expected_checkpoint)
         resume_id = str(checkpoint["transfer_id"])
@@ -1079,7 +1093,7 @@ def _resumable_upload(
         and state.get("resumed") is True
     )
     status = state.get("status")
-    progress = _ProgressDisplay(not quiet)
+    progress = _ProgressDisplay(not quiet, callback=progress_callback)
     try:
         if resumed and status in ("receiving", "complete"):
             if status != "complete":
@@ -1126,6 +1140,7 @@ def _resumable_upload(
             if _source_identity(opened) != expected_identity:
                 raise Nass3cpError("local source was replaced before it could be read")
             for index in range(chunks):
+                _check_upload_cancelled(cancel_event)
                 expected = _chunk_length(size, chunk_size, index)
                 data = handle.read(expected)
                 if len(data) != expected:
@@ -1168,6 +1183,7 @@ def _resumable_upload(
                 completed_size,
             )
             while next_missing < len(missing) or active:
+                _check_upload_cancelled(cancel_event)
                 while (
                     first_error is None
                     and next_missing < len(missing)
@@ -1231,6 +1247,7 @@ def _resumable_upload(
             if _source_identity(after) != expected_identity:
                 raise Nass3cpError("local source changed during transfer")
 
+        _check_upload_cancelled(cancel_event)
         api.commit(transfer_id, digest.hexdigest())
         wait_for_state(
             api,
@@ -1263,6 +1280,8 @@ def upload(
     destination_mtime_ns: Optional[int] = None,
     source_identity: Optional[Tuple[int, int, int, int]] = None,
     resume: bool = False,
+    checkpoint_path: Optional[str] = None,
+    resume_identity: Optional[Mapping[str, Any]] = None,
     progress_callback: Optional[Callable[[str, int, int], None]] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> None:
@@ -1287,8 +1306,6 @@ def upload(
         before.st_mtime_ns if destination_mtime_ns is None else destination_mtime_ns
     )
     if resume:
-        if progress_callback is not None or cancel_event is not None:
-            raise ValueError("upload callbacks require pipeline mode")
         if compression is not None:
             raise ValueError("resumable single-file uploads cannot use compression")
         _resumable_upload(
@@ -1301,6 +1318,10 @@ def upload(
             transfer_timeout,
             quiet,
             requested_mtime_ns,
+            checkpoint_path=None if checkpoint_path is None else Path(checkpoint_path),
+            resume_identity=resume_identity,
+            progress_callback=progress_callback,
+            cancel_event=cancel_event,
         )
         return
     if compression is not None:
@@ -1535,6 +1556,8 @@ def _resumable_download(
     jobs: int,
     transfer_timeout: int,
     quiet: bool,
+    progress_callback: Optional[Callable[[str, int, int], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> None:
     checkpoint_path = _resume_path(destination, "download")
     checkpoint = _load_resume(checkpoint_path)
@@ -1577,7 +1600,7 @@ def _resumable_download(
         and initial.get("resumed") is True
     )
     partial: Optional[Path] = None
-    progress = _ProgressDisplay(not quiet)
+    progress = _ProgressDisplay(not quiet, callback=progress_callback)
     try:
         if not resumed:
             fd, temporary = tempfile.mkstemp(
@@ -1730,6 +1753,7 @@ def _resumable_download(
                     completed_size,
                 )
                 while next_missing < len(missing) or active:
+                    _check_download_cancelled(cancel_event)
                     while (
                         first_error is None
                         and next_missing < len(missing)
@@ -1858,8 +1882,6 @@ def download(
             raise Nass3cpError("local destination exists; use --overwrite: %s" % destination)
 
     if resume:
-        if progress_callback is not None or cancel_event is not None:
-            raise ValueError("download callbacks require pipeline mode")
         if compression is not None:
             raise ValueError("resumable single-file downloads cannot use compression")
         _resumable_download(
@@ -1870,6 +1892,8 @@ def download(
             jobs,
             transfer_timeout,
             quiet,
+            progress_callback=progress_callback,
+            cancel_event=cancel_event,
         )
         return
 

@@ -1072,7 +1072,8 @@ class ServerTransferTests(unittest.TestCase):
                 identifier = json.loads(request("/api/uploads", "POST", outside)[2])["enqueued_ids"][0]
                 self.assertEqual(request("/api/uploads/" + identifier + "/file", "PUT", b"x")[0], 403)
                 self.assertFalse((self.base / "escape").exists())
-            self.assertLessEqual(self.fake.max_objects, 3)
+            # A resumable upload keeps every block in the relay until it commits.
+            self.assertLessEqual(self.fake.max_objects, 6)
             self.assertFalse(list(self.root.glob(".nass3cp-*.part")))
         finally:
             browser.shutdown()
@@ -1145,7 +1146,8 @@ class ServerTransferTests(unittest.TestCase):
                 self.assertEqual(state["items"][1]["sent"], len(content))
                 self.assertEqual(request("/api/downloads/" + identifier + "/file")[0], 409)
             self.assertFalse(self.fake.objects)
-            self.assertLessEqual(self.fake.max_objects, 3)
+            # A resumable download keeps every block in the relay until it acknowledges.
+            self.assertLessEqual(self.fake.max_objects, (len(content) + 3) // 4)
         finally:
             browser.shutdown()
             browser.server_close()

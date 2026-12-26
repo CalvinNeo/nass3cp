@@ -359,9 +359,13 @@ class BrowserHandler(BaseHTTPRequestHandler):
                     self._json(202, self.browser.downloads.enqueue(body))
                 else:
                     match = re.fullmatch(r"/api/downloads/([0-9a-f]{32})/cancel", self.path)
+                    if match:
+                        self._json(200, self.browser.downloads.cancel(match.group(1)))
+                        return
+                    match = re.fullmatch(r"/api/downloads/([0-9a-f]{32})/resume", self.path)
                     if not match:
                         raise DownloadError(404, "Download endpoint not found.")
-                    self._json(200, self.browser.downloads.cancel(match.group(1)))
+                    self._json(200, self.browser.downloads.resume(match.group(1)))
                 return
             with self.browser.api_lock:
                 if self.path == "/api/searches":

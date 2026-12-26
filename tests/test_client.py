@@ -143,8 +143,9 @@ class PipelineUploadApi(FakeApi):
         super().__init__()
         self.received = {}
 
-    def create_upload(self, path, size, mtime_ns, overwrite, inflight=None):
-        state = super().create_upload(path, size, mtime_ns, overwrite, inflight)
+    def create_upload(self, path, size, mtime_ns, overwrite, inflight=None, resume=False, resume_id=None):
+        state = super().create_upload(path, size, mtime_ns, overwrite, inflight,
+                                      resume=resume, resume_id=resume_id)
         state.update(
             {
                 "status": "receiving",
@@ -207,7 +208,7 @@ class PipelineDownloadApi(FakeApi):
                 }
             )
 
-    def create_download(self, path, inflight=None):
+    def create_download(self, path, inflight=None, resume=False, resume_id=None):
         size = len(self.remote_content)
         self.inflight = inflight
         self.current = {
@@ -225,7 +226,8 @@ class PipelineDownloadApi(FakeApi):
             "chunks_consumed": 0,
             "producer_complete": False,
         }
-        self._fill()
+        if not resume:
+            self._fill()
         return dict(self.current)
 
     def acknowledge_chunk(self, transfer_id, index, digest):

@@ -98,43 +98,24 @@
     retry.textContent = "Retry";
     retry.addEventListener("click", async () => {
       const file = localFiles.get(item.id);
-      const destination = item.path.slice(0, item.path.lastIndexOf("/")) || "/";
-      if (item.transport === "nathole") {
-        // Resume this same queue entry instead of creating a new upload task.
-        retry.disabled = true;
-        try {
-          await request("/api/uploads/" + item.id + "/resume", {});
-          cancelling.delete(item.id);
-          if (file) {
-            localFiles.set(item.id, file);
-            showError("");
-            refresh();
-          } else {
-            pending = {id: item.id, name: item.name, size: item.size, transport: item.transport};
-            const choice = document.getElementById("upload-transport");
-            if (choice) choice.value = item.transport;
-            document.getElementById("transfers-dialog").close();
-            document.getElementById("upload-tools").open = true;
-            chooser.click();
-          }
-        } catch (problem) { showError(problem.message); }
-        finally { retry.disabled = false; }
-        return;
-      }
-      if (!file) {
-        // Keep the destination and method, so the chosen file retries the same transfer.
-        pending = {folder: destination, transport: item.transport};
-        const choice = document.getElementById("upload-transport");
-        if (choice) choice.value = item.transport;
-        document.getElementById("transfers-dialog").close();
-        document.getElementById("upload-tools").open = true;
-        chooser.click();
-        return;
-      }
       retry.disabled = true;
       try {
-        await queue([file], destination, item.transport);
-        localFiles.delete(item.id);
+        // Resume this same queue entry instead of creating a new upload task.
+        await request("/api/uploads/" + item.id + "/resume", {});
+        cancelling.delete(item.id);
+        if (file) {
+          localFiles.set(item.id, file);
+          showError("");
+          refresh();
+        } else {
+          // Ask for the same file again and attach it to this same entry.
+          pending = {id: item.id, name: item.name, size: item.size, transport: item.transport};
+          const choice = document.getElementById("upload-transport");
+          if (choice) choice.value = item.transport;
+          document.getElementById("transfers-dialog").close();
+          document.getElementById("upload-tools").open = true;
+          chooser.click();
+        }
       } catch (problem) { showError(problem.message); }
       finally { retry.disabled = false; }
     });
@@ -300,8 +281,7 @@
       view.cancel.hidden = terminal.has(item.status);
       view.cancel.disabled = item.status === "cancelling" || cancelling.has(item.id);
       view.retry.hidden = !["failed", "cancelled"].includes(item.status);
-      view.retry.textContent = item.transport === "nathole" ? "Resume again" :
-        (localFiles.has(item.id) ? "Retry" : "Choose again");
+      view.retry.textContent = "Resume again";
       if (item.status === "complete") localFiles.delete(item.id);
       view.item = item;
       updateLink(view, item);

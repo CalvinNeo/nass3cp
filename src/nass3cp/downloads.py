@@ -11,9 +11,10 @@ from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional
 
+from .browserstate import remove_resume_directory, resume_directory, sweep_resume_root
 from .client import ApiClient, download
 from .direct import link_snapshot
-from .errors import DownloadCancelled, Nass3cpError
+from .errors import DownloadCancelled, Nass3cpError, ProtocolError
 
 
 MAX_FILES = 1000
@@ -101,6 +102,7 @@ class DownloadManager:
         self._queue = deque()  # type: deque
         self._threads = []  # type: list
         self._closed = False
+        sweep_resume_root()
 
     def _snapshot(self, item: _Item) -> Dict[str, Any]:
         elapsed = time.monotonic() - item.started if item.started is not None else 0
@@ -183,63 +185,64 @@ class DownloadManager:
             with self._condition:
                 item.total = info["size"]
                 item.started = time.monotonic()
-            with tempfile.TemporaryDirectory(prefix="nass3cp-browser-download-") as directory:
-                if shutil.disk_usage(directory).free < item.total:
-                    raise Nass3cpError("Not enough local temporary disk space for this file.")
-                # Even a verified cache remains explicitly temporary until the
-                # browser has received it. No NAS filename becomes a local path.
-                target = Path(directory) / "payload.nass3cp-part"
+            directory = resume_directory(item.id)
+            if shutil.disk_usage(str(directory)).free < item.total:
+                raise Nass3cpError("Not enough local temporary disk space for this file.")
+            # Even a verified cache remains explicitly temporary until the
+            # browser has received it. No NAS filename becomes a local path.
+            target = directory / "payload.nass3cp-part"
 
-                def progress(label: str, completed: int, total: int) -> None:
-                    if item.cancelled.is_set():
-                        raise DownloadCancelled("Download cancelled")
-                    with self._condition:
-                        if item.status == "cancelling":
-                            return
-                        if label != "waiting for nathole":
-                            item.total = total
-                        if label == "verify download":
-                            item.status, item.phase = "verifying", "Verifying SHA-256"
-                        elif label in ("download from S3", "copy from NAS via S3", "download via nathole"):
-                            item.status, item.phase = "downloading", "Downloading"
-                            item.received = max(0, min(completed, total))
-                        elif label == "waiting for nathole":
-                            item.status, item.phase = "preparing", "Waiting for nathole"
-                        else:
-                            item.status, item.phase = "preparing", "Preparing on NAS"
-
-                try:
-                    if item.transport == "nathole":
-                        self.direct_transfers.download(item.path, str(target), progress, item.cancelled)
-                    else:
-                        download(api, item.path, str(target), False, self.jobs, self.transfer_timeout,
-                                 True, self.inflight, progress_callback=progress, cancel_event=item.cancelled)
-                finally:
-                    if item.transfer_id is not None:
-                        if item.cancelled.is_set() or not target.exists():
-                            api.abort(item.transfer_id)
-                        with self._condition:
-                            item.transfer_id = None
+            def progress(label: str, completed: int, total: int) -> None:
+                if item.cancelled.is_set():
+                    raise DownloadCancelled("Download cancelled")
                 with self._condition:
-                    if item.cancelled.is_set():
-                        raise DownloadCancelled("Download cancelled")
-                    item.total = item.received = target.stat().st_size
-                    item.artifact = target
-                    item.status, item.phase = "ready", "Ready to save"
-                    deadline = time.monotonic() + self.ready_timeout
-                    self._condition.notify_all()
-                    # Keep the concurrency slot until the browser receives this
-                    # file, so blocked downloads cannot accumulate a disk cache.
-                    while item.status != "complete":
-                        if not item.streaming:
-                            if item.cancelled.is_set():
-                                raise DownloadCancelled("Download cancelled")
-                            if time.monotonic() >= deadline:
-                                item.status, item.phase = "expired", "Save link expired"
-                                item.error = "The file was not saved within 10 minutes. Queue it again."
-                                break
-                        self._condition.wait(timeout=0.5)
-                    item.artifact = None
+                    if item.status == "cancelling":
+                        return
+                    if label != "waiting for nathole":
+                        item.total = total
+                    if label == "verify download":
+                        item.status, item.phase = "verifying", "Verifying SHA-256"
+                    elif label in ("download from S3", "copy from NAS via S3", "download via nathole"):
+                        item.status, item.phase = "downloading", "Downloading"
+                        item.received = max(0, min(completed, total))
+                    elif label == "waiting for nathole":
+                        item.status, item.phase = "preparing", "Waiting for nathole"
+                    else:
+                        item.status, item.phase = "preparing", "Preparing on NAS"
+
+            try:
+                if item.transport == "nathole":
+                    self.direct_transfers.download(item.path, str(target), progress, item.cancelled)
+                else:
+                    self._download_resumable(api, item, target, progress)
+            finally:
+                if item.transfer_id is not None:
+                    # A failed resumable download keeps its NAS transfer; only a
+                    # cancellation, or a method without resume, discards it.
+                    if item.cancelled.is_set() or (item.transport == "nathole" and not target.exists()):
+                        api.abort(item.transfer_id)
+                    with self._condition:
+                        item.transfer_id = None
+            with self._condition:
+                if item.cancelled.is_set():
+                    raise DownloadCancelled("Download cancelled")
+                item.total = item.received = target.stat().st_size
+                item.artifact = target
+                item.status, item.phase = "ready", "Ready to save"
+                deadline = time.monotonic() + self.ready_timeout
+                self._condition.notify_all()
+                # Keep the concurrency slot until the browser receives this
+                # file, so blocked downloads cannot accumulate a disk cache.
+                while item.status != "complete":
+                    if not item.streaming:
+                        if item.cancelled.is_set():
+                            raise DownloadCancelled("Download cancelled")
+                        if time.monotonic() >= deadline:
+                            item.status, item.phase = "expired", "Save link expired"
+                            item.error = "The file was not saved within 10 minutes. Queue it again."
+                            break
+                    self._condition.wait(timeout=0.5)
+                item.artifact = None
         except DownloadCancelled:
             with self._condition:
                 item.status, item.phase = "cancelled", "Cancelled"
@@ -252,9 +255,57 @@ class DownloadManager:
                     item.status, item.phase, item.error = "failed", "Failed", str(exc)
         finally:
             with self._condition:
+                final = item.status
                 item.artifact = None
                 item.finished = time.monotonic()
                 self._condition.notify_all()
+            # A failed S3 download keeps its partial file and checkpoint for a resume.
+            if final != "failed" or item.transport == "nathole":
+                remove_resume_directory(item.id)
+
+    def _download_resumable(self, api: Any, item: _Item, target: Path, progress: Any) -> None:
+        """Download through the resumable S3 path, falling back for an older NAS."""
+        try:
+            download(api, item.path, str(target), False, self.jobs, self.transfer_timeout,
+                     True, self.inflight, resume=True,
+                     progress_callback=progress, cancel_event=item.cancelled)
+        except ProtocolError as exc:
+            if "does not support resumable" not in str(exc):
+                raise
+            # An older NAS only offers the pipeline, so download the whole file again.
+            download(api, item.path, str(target), False, self.jobs, self.transfer_timeout,
+                     True, self.inflight, progress_callback=progress, cancel_event=item.cancelled)
+
+    def resume(self, identifier: str) -> Dict[str, Any]:
+        """Requeue a finished entry so the same download task can be retried."""
+        with self._condition:
+            item = self._items.get(identifier)
+            if item is None:
+                raise DownloadError(404, "Download does not belong to this browser session.")
+            if self._closed:
+                raise DownloadError(503, "The local browser service is closing.")
+            if item.status == "complete":
+                raise DownloadError(409, "A completed download cannot be resumed.")
+            if item.status not in TERMINAL:
+                raise DownloadError(409, "This download has not finished yet.")
+            item.status, item.phase = "queued", "Queued"
+            item.error = None
+            item.total = None
+            item.received = item.sent = 0
+            item.started = item.finished = None
+            item.artifact = None
+            item.streaming = False
+            item.transfer_id = None
+            item.abort_started = False
+            item.cancelled = threading.Event()
+            self._queue.append(item)
+            if not self._threads:
+                for _ in range(self.concurrency):
+                    worker = threading.Thread(target=self._worker, daemon=True)
+                    self._threads.append(worker)
+                    worker.start()
+            self._condition.notify_all()
+            return self.state()
 
     def _abort(self, identifier: str) -> None:
         try:

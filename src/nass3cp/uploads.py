@@ -11,9 +11,10 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Dict, Mapping, Optional
 
+from .browserstate import remove_resume_directory, resume_directory, sweep_resume_root
 from .client import ApiClient, upload
 from .direct import link_snapshot
-from .errors import Nass3cpError, UploadCancelled
+from .errors import Nass3cpError, ProtocolError, UploadCancelled
 
 
 MAX_FILES = 1000
@@ -76,6 +77,7 @@ class UploadManager:
         self._active = {transport: None for transport in transports}  # type: Dict[str, Optional[_Item]]
         self._worker_threads = {}  # type: Dict[str, threading.Thread]
         self._closed = False
+        sweep_resume_root()
 
     def state(self) -> Dict[str, Any]:
         with self._condition:
@@ -281,9 +283,7 @@ class UploadManager:
                 self.direct_transfers.upload(source, item.path, item.mtime_ms * 1_000_000,
                                              progress, item.cancelled)
             else:
-                upload(api, source, item.path, False, self.jobs, self.transfer_timeout, True, self.inflight,
-                       destination_mtime_ns=item.mtime_ms * 1_000_000,
-                       progress_callback=progress, cancel_event=item.cancelled)
+                self._upload_resumable(api, item, source, progress)
             item.sent = item.size
         except Exception as exc:
             if item.cancelled.is_set():
@@ -291,8 +291,15 @@ class UploadManager:
             else:
                 status, phase, error = "failed", "Failed", str(exc)
         finally:
-            if api is not None and item.transfer_id and status != "complete":
-                self._abort(item.transfer_id)
+            if item.transport != "nathole":
+                if status == "complete":
+                    remove_resume_directory(item.id)
+                elif status == "cancelled":
+                    # Only an explicit cancellation discards the resume state;
+                    # a failure keeps the checkpoint and the NAS transfer.
+                    if api is not None and item.transfer_id:
+                        self._abort(item.transfer_id)
+                    remove_resume_directory(item.id)
             try:
                 item.directory.cleanup()
             except OSError:
@@ -300,6 +307,24 @@ class UploadManager:
             finally:
                 item.directory = None
                 self._finish(item, status, phase, error)
+
+    def _upload_resumable(self, api: Any, item: _Item, source: str, progress: Any) -> None:
+        """Upload through the resumable S3 path, falling back for an older NAS."""
+        checkpoint = resume_directory(item.id) / "upload.json"
+        try:
+            upload(api, source, item.path, False, self.jobs, self.transfer_timeout, True, self.inflight,
+                   destination_mtime_ns=item.mtime_ms * 1_000_000,
+                   resume=True,
+                   checkpoint_path=str(checkpoint),
+                   resume_identity={"browser_item": item.id},
+                   progress_callback=progress, cancel_event=item.cancelled)
+        except ProtocolError as exc:
+            if "does not support resumable" not in str(exc):
+                raise
+            # An older NAS only offers the pipeline, so upload the whole file again.
+            upload(api, source, item.path, False, self.jobs, self.transfer_timeout, True, self.inflight,
+                   destination_mtime_ns=item.mtime_ms * 1_000_000,
+                   progress_callback=progress, cancel_event=item.cancelled)
 
     def _abort(self, identifier: str) -> None:
         try:
