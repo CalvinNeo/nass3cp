@@ -41,6 +41,7 @@ _LINK_LINES = (
                           r"retransmissions=(?P<retransmissions>\d+)\s*$")),
     ("nat", re.compile(r"^\[[^\]]+\] NAT mapping=(?P<mapping>\S+) filtering=(?P<filtering>\S+) "
                        r"type=(?P<type>\S+)(?:\s+samples=\[[^\]]*\])?\s*$")),
+    ("stats", re.compile(r"^\[transport\] stats (?P<fields>\S+(?: \S+)*)\s*$")),
 )
 _ATTEMPT_FIELDS = ("round", "samples", "label", "strategy", "advertised", "sockets", "local", "round_trips")
 
@@ -129,6 +130,109 @@ def validate_keys(folder: Path, server: bool) -> None:
         raise ConfigError("invalid nathole credential bundle") from exc
 
 
+def _read_system_cpu() -> Any:
+    """Return (idle_ticks, total_ticks) from /proc/stat, or None when unavailable."""
+    try:
+        with open("/proc/stat", "r", encoding="ascii") as handle:
+            fields = handle.readline().split()
+    except (OSError, ValueError):
+        return None
+    if not fields or fields[0] != "cpu":
+        return None
+    try:
+        numbers = [int(value) for value in fields[1:9]]
+    except ValueError:
+        return None
+    if len(numbers) < 4:
+        return None
+    return numbers[3] + (numbers[4] if len(numbers) > 4 else 0), sum(numbers)
+
+
+def _read_process_cpu(pid: Any) -> Any:
+    """Return utime+stime clock ticks of one process, or None when unavailable."""
+    try:
+        with open("/proc/%d/stat" % int(pid), "r", encoding="ascii") as handle:
+            line = handle.read()
+        fields = line[line.rindex(")") + 2:].split()
+        return int(fields[11]) + int(fields[12])
+    except (OSError, ValueError, IndexError, TypeError):
+        return None
+
+
+def _read_load() -> Any:
+    """Return the three load averages from /proc/loadavg, or None."""
+    try:
+        with open("/proc/loadavg", "r", encoding="ascii") as handle:
+            fields = handle.read().split()
+        return [round(float(value), 2) for value in fields[:3]]
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _read_memory() -> Any:
+    """Return the used-memory percentage from /proc/meminfo, or None."""
+    values: Dict[str, int] = {}
+    try:
+        with open("/proc/meminfo", "r", encoding="ascii") as handle:
+            for line in handle:
+                name, _, rest = line.partition(":")
+                if name in ("MemTotal", "MemAvailable"):
+                    values[name] = int(rest.split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+    total, available = values.get("MemTotal"), values.get("MemAvailable")
+    if not total or available is None or total <= 0:
+        return None
+    return round(100.0 * (total - available) / total, 1)
+
+
+def _clock_ticks() -> float:
+    try:
+        ticks = float(os.sysconf("SC_CLK_TCK"))
+    except (AttributeError, OSError, ValueError):
+        return 100.0
+    return ticks if ticks > 0 else 100.0
+
+
+class HostSampler:
+    """NAS CPU, load and memory figures from /proc, without external dependencies."""
+
+    def __init__(self) -> None:
+        self.previous: Any = None
+
+    def sample(self, pids: Any) -> Dict[str, Any]:
+        now = time.monotonic()
+        system = _read_system_cpu()
+        workers = {str(pid): _read_process_cpu(pid) for pid in pids}
+        previous = self.previous
+        self.previous = (now, system, workers)
+        value: Dict[str, Any] = {}
+        load, memory = _read_load(), _read_memory()
+        if load is not None:
+            value["load"] = load
+        if memory is not None:
+            value["mem_percent"] = memory
+        if previous is None:
+            return value
+        elapsed = now - previous[0]
+        if elapsed <= 0:
+            return value
+        if system is not None and previous[1] is not None:
+            idle, total = system[0] - previous[1][0], system[1] - previous[1][1]
+            if total > 0:
+                value["cpu_percent"] = round(max(0.0, min(100.0, 100.0 * (1 - idle / total))), 1)
+        ticks = _clock_ticks()
+        usage = {}
+        for name, current in workers.items():
+            before = previous[2].get(name)
+            if before is None or current is None:
+                continue
+            usage[name] = round(max(0.0, 100.0 * (current - before) / (elapsed * ticks)), 1)
+        if usage:
+            value["worker_cpu_percent"] = usage
+        return value
+
+
 class ServiceProcess:
     """Own one nathole daemon; its independent supervisor owns the tunnel workers."""
 
@@ -143,6 +247,8 @@ class ServiceProcess:
         self.retries = 0
         self.responses: Dict[str, Any] = {}
         self.thread: Optional[threading.Thread] = None
+        self.pids: Dict[str, Any] = {}
+        self.transport_sample: Any = None
 
     def start(self) -> None:
         validate_program(self.program)
@@ -196,14 +302,60 @@ class ServiceProcess:
                                      mean_rtt_ms=float(match.group("rtt")))
                 elif kind == "ready":
                     self.link["mutual_tls"] = match.group("mutual") == "true"
+                    # A new tunnel starts with fresh counters and rates.
+                    self.link.pop("transport", None)
+                    self.transport_sample = None
                 elif kind == "nat":
                     self.link.update(nat_mapping=match.group("mapping"),
                                      nat_filtering=match.group("filtering"), nat_type=match.group("type"))
+                elif kind == "stats":
+                    self._observe_transport(match.group("fields"))
                 else:
                     self.link.update(tunnel_sent=int(match.group("sent")),
                                      tunnel_received=int(match.group("received")),
                                      retransmissions=int(match.group("retransmissions")))
             return
+
+    _TRANSPORT_FIELDS = ("cwnd", "inflight", "window", "chunk", "srtt_ms", "rttvar_ms", "rto_ms",
+                         "retransmissions", "data_packets", "sent_bytes", "received_bytes",
+                         "tx_queue", "rx_queue", "reorder", "rejected")
+
+    def _observe_transport(self, fields: str) -> None:
+        """Record one periodic transport sample and derive rates from the previous one."""
+        values: Dict[str, Any] = {}
+        for item in fields.split(" "):
+            name, separator, raw = item.partition("=")
+            if not separator or name not in self._TRANSPORT_FIELDS:
+                continue
+            if raw == "None":
+                values[name] = None  # No round trip has been measured yet.
+                continue
+            try:
+                values[name] = int(raw) if raw.lstrip("-").isdigit() else float(raw)
+            except ValueError:
+                continue
+        if len(values) != len(self._TRANSPORT_FIELDS):
+            return
+        now = time.monotonic()
+        previous = self.transport_sample
+        self.transport_sample = (now, values["sent_bytes"], values["received_bytes"],
+                                 values["retransmissions"], values["data_packets"])
+        if values["data_packets"] > 0:
+            values["loss_total"] = round(values["retransmissions"] / values["data_packets"], 4)
+        if previous is not None:
+            elapsed = now - previous[0]
+            if elapsed > 0:
+                values["sent_bps"] = int(max(0, values["sent_bytes"] - previous[1]) / elapsed)
+                values["received_bps"] = int(max(0, values["received_bytes"] - previous[2]) / elapsed)
+                packets = values["data_packets"] - previous[4]
+                if packets > 0:
+                    values["loss"] = round(max(0, values["retransmissions"] - previous[3]) / packets, 4)
+        self.link["transport"] = values
+
+    def worker_pids(self) -> Dict[str, Any]:
+        """Return the current tunnel worker process identifiers."""
+        with self.condition:
+            return dict(self.pids)
 
     def snapshot(self) -> Dict[str, Any]:
         """Return the current link facts for the local browser."""
@@ -257,12 +409,18 @@ class ServiceProcess:
                             self.peers[value["name"]] = value["endpoint"]
                         elif event == "peer_retry":
                             self.peers.pop(value.get("name"), None)
+                            self.pids.pop(value.get("name"), None)
                             self.retries += 1
                             retry_seconds = value.get("retry_seconds")
                             if isinstance(retry_seconds, (int, float)) and not isinstance(retry_seconds, bool):
                                 self.link["retry_seconds"] = retry_seconds
                         elif event in ("peer_removed", "peer_starting"):
                             self.peers.pop(value.get("name"), None)
+                            name, pid = value.get("name"), value.get("pid")
+                            if event == "peer_starting" and isinstance(pid, int) and not isinstance(pid, bool):
+                                self.pids[name] = pid
+                            else:
+                                self.pids.pop(name, None)
                         request_id = value.get("id")
                         if request_id in self.responses:
                             self.responses[request_id] = value
@@ -273,6 +431,7 @@ class ServiceProcess:
                 with self.condition:
                     self.started = False
                     self.peers.clear()
+                    self.pids.clear()
                     self.condition.notify_all()
                 if process is not None:
                     try:
@@ -362,6 +521,7 @@ class ServerTunnels:
         self.lock = threading.RLock()
         self.config_file = self.directory / "service.json"
         self.service = ServiceProcess(config.program, self.config_file)
+        self.host = HostSampler()
 
     def _configuration(self) -> Dict[str, Any]:
         peers = []
@@ -389,6 +549,12 @@ class ServerTunnels:
         value = {"server_id": self.identity, "coordinator": self.config.server}
         if self.config.keys_dir is not None:
             value["imported_room"] = self.config.room
+        return value
+
+    def link(self) -> Dict[str, Any]:
+        """Describe this side of the tunnel for an authenticated client."""
+        value = self.service.snapshot()
+        value["host"] = self.host.sample(self.service.worker_pids().values())
         return value
 
     def register(self, body: Dict[str, Any]) -> Dict[str, Any]:
@@ -465,6 +631,9 @@ class ClientTunnel:
         self.profile_lock: Any = None
         self.closed = threading.Event()
         self.lock = threading.Lock()
+        self.nas_link: Optional[Dict[str, Any]] = None
+        self.poller: Optional[threading.Thread] = None
+        self.poll_lock = threading.Lock()
 
     def _connect(self) -> None:
         imported = os.environ.get("NASS3CP_NATHOLE_KEYS")
@@ -538,10 +707,55 @@ class ClientTunnel:
             status["state"] = "idle"
         else:
             status.update(self.service.snapshot())
+            self._start_poller()
+        with self.poll_lock:
+            nas = self.nas_link
+        if nas is not None:
+            status["nas"] = nas
         return status
 
-    def endpoint(self, cancel: threading.Event) -> Any:
+    def _tunnel_api(self, endpoint: str) -> Any:
         from .client import ApiClient
+        host, port = endpoint.rsplit(":", 1)
+        if not ipaddress.IPv4Address(host).is_loopback or not 1 <= int(port) <= 65535:
+            raise Nass3cpError("invalid local nathole endpoint")
+        api = ApiClient("http://" + endpoint, self.api.password, trusted_tunnel=True)
+        # Local tunnel traffic must never be sent through environment HTTP proxies.
+        from urllib.request import ProxyHandler, build_opener
+        from .net import NoRedirectHandler
+        api.opener = build_opener(ProxyHandler({}), NoRedirectHandler())
+        return api
+
+    def _start_poller(self) -> None:
+        with self.poll_lock:
+            if self.poller is not None or self.closed.is_set():
+                return
+            self.poller = threading.Thread(target=self._poll_nas, daemon=True, name="nathole-nas-link")
+            self.poller.start()
+
+    def _poll_nas(self) -> None:
+        """Keep the NAS side of the link fresh for the local browser panel."""
+        from urllib.request import Request
+        while not self.closed.wait(2.0):
+            service = self.service
+            if service is None:
+                continue
+            try:
+                endpoint = service.snapshot().get("endpoint")
+                if not endpoint:
+                    continue
+                api = self._tunnel_api(endpoint)
+                request = Request(api.base_url + "/v1/nathole/link",
+                                  headers={"Authorization": "Bearer " + api.password})
+                with api.opener.open(request, timeout=2) as response:
+                    value = json.loads(response.read(65536).decode("utf-8"))
+            except Exception:
+                continue  # An older NAS has no link endpoint, or the tunnel is busy.
+            if isinstance(value, dict):
+                with self.poll_lock:
+                    self.nas_link = value
+
+    def endpoint(self, cancel: threading.Event) -> Any:
         with self.lock:
             if self.closed.is_set():
                 raise Nass3cpError("nathole client is closing")
@@ -554,14 +768,8 @@ class ClientTunnel:
                         self.profile_lock = None
                     raise
             endpoint = self.service.wait_peer("nas", cancel)
-        host, port = endpoint.rsplit(":", 1)
-        if not ipaddress.IPv4Address(host).is_loopback or not 1 <= int(port) <= 65535:
-            raise Nass3cpError("invalid local nathole endpoint")
-        api = ApiClient("http://" + endpoint, self.api.password, trusted_tunnel=True)
-        # Local tunnel traffic must never be sent through environment HTTP proxies.
-        from urllib.request import ProxyHandler, build_opener
-        from .net import NoRedirectHandler
-        api.opener = build_opener(ProxyHandler({}), NoRedirectHandler())
+        api = self._tunnel_api(endpoint)
+        self._start_poller()
         return api
 
     def close(self) -> None:
@@ -576,3 +784,6 @@ class ClientTunnel:
             if self.profile_lock:
                 self.profile_lock.close()
                 self.profile_lock = None
+        if self.poller:
+            self.poller.join(timeout=3)
+            self.poller = None

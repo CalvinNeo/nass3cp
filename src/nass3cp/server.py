@@ -1763,6 +1763,11 @@ class RequestHandler(BaseHTTPRequestHandler):
                     value["nathole"] = self.app.nathole.info()
                 self._send_json(HTTPStatus.OK, value)
                 return
+            if parsed.path == "/v1/nathole/link":
+                if self.app.nathole is None:
+                    raise ApiError(404, "not_found", "endpoint not found")
+                self._send_json(HTTPStatus.OK, self.app.nathole.link())
+                return
             if parsed.path == "/v1/files/resume":
                 if self.app.nathole is None:
                     raise ApiError(404, "not_found", "endpoint not found")

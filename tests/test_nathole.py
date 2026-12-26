@@ -22,7 +22,7 @@ from nass3cp.config import NatholeConfig, S3Config, ServerConfig, load_server_co
 from nass3cp.direct import DirectTransfers, resume_key
 from nass3cp.downloads import DownloadError, DownloadManager
 from nass3cp.errors import ConfigError, DownloadCancelled, Nass3cpError, ProtocolError
-from nass3cp.nathole import ClientTunnel, ServerTunnels, ServiceProcess
+from nass3cp.nathole import ClientTunnel, HostSampler, ServerTunnels, ServiceProcess
 from nass3cp.server import Nass3cpHTTPServer, RequestHandler, ServerApp, run
 from nass3cp.uploads import UploadError, UploadManager
 
@@ -164,6 +164,46 @@ class LinkStatusTests(unittest.TestCase):
         self.assertEqual(tunnel.link_status(), {"coordinator": "127.0.0.1:40000", "nas_id": "a" * 32,
                                                 "room": None, "state": "idle"})
         self.assertIsNone(DirectTransfers(SimpleNamespace(endpoint=lambda _: None)).link_status())
+
+    def test_transport_stats_lines_become_rates_and_loss_estimates(self):
+        service = ServiceProcess(PROGRAM, Path("unused.json"))
+        service._observe("[transport] stats cwnd=64.0 inflight=12 window=256 chunk=1200 srtt_ms=None "
+                         "rttvar_ms=0.0 rto_ms=300.0 retransmissions=0 data_packets=0 sent_bytes=0 "
+                         "received_bytes=0 tx_queue=0 rx_queue=0 reorder=0 rejected=0")
+        transport = service.snapshot()["transport"]
+        self.assertEqual((transport["cwnd"], transport["inflight"], transport["window"]), (64.0, 12, 256))
+        self.assertIsNone(transport["srtt_ms"])
+        self.assertNotIn("sent_bps", transport)  # The first sample has nothing to compare with.
+        service._observe("[transport] stats cwnd=128.0 inflight=64 window=256 chunk=1200 srtt_ms=5.7 "
+                         "rttvar_ms=1.2 rto_ms=100.0 retransmissions=6 data_packets=1200 sent_bytes=1440000 "
+                         "received_bytes=720000 tx_queue=3 rx_queue=1 reorder=2 rejected=4")
+        transport = service.snapshot()["transport"]
+        self.assertEqual((transport["srtt_ms"], transport["rto_ms"]), (5.7, 100.0))
+        self.assertEqual(transport["loss_total"], 0.005)
+        self.assertEqual(transport["loss"], 0.005)
+        self.assertGreaterEqual(transport["sent_bps"], 0)
+        service._observe("[transport] stats cwnd=2.0 inflight=1 window=256 chunk=1200 srtt_ms=5.7 "
+                         "rttvar_ms=1.2 rto_ms=100.0 retransmissions=9 data_packets=1500 sent_bytes=1800000 "
+                         "received_bytes=900000 tx_queue=0 rx_queue=0 reorder=0 rejected=4 ignored=value")
+        self.assertEqual(service.snapshot()["transport"]["data_packets"], 1500)
+        # A new tunnel starts with fresh counters, so stale rates never leak into it.
+        service._observe("[tunnel] TUNNEL_READY listen=127.0.0.1:5000 mutual_TLS=true")
+        self.assertNotIn("transport", service.snapshot())
+
+
+class HostSamplerTests(unittest.TestCase):
+    def test_sampler_reports_cpu_and_load_only_where_proc_exists(self):
+        sampler = HostSampler()
+        first = sampler.sample([os.getpid()])
+        self.assertIsInstance(first, dict)
+        time.sleep(0.05)
+        second = sampler.sample([os.getpid()])
+        if os.path.exists("/proc/stat"):
+            self.assertIn("cpu_percent", second)
+            self.assertIn(str(os.getpid()), second.get("worker_cpu_percent", {}))
+            self.assertEqual(len(second["load"]), 3)
+        else:
+            self.assertEqual((first, second), ({}, {}))
 
 
 class DirectFileTests(unittest.TestCase):
@@ -363,6 +403,14 @@ class DirectFileTests(unittest.TestCase):
         finally:
             self.app.direct_lock.release()
 
+    def test_link_endpoint_returns_the_nas_side_snapshot(self):
+        self.app.nathole.link.return_value = {"state": "ready", "host": {"cpu_percent": 12.5},
+                                             "transport": {"cwnd": 64.0, "inflight": 8}}
+        value = self.api.request("GET", "/v1/nathole/link")
+        self.assertEqual(value["host"]["cpu_percent"], 12.5)
+        self.assertEqual(value["transport"]["inflight"], 8)
+        self.app.nathole.link.assert_called_once_with()
+
     def test_remote_plain_http_cannot_register_new_credentials(self):
         with patch("nass3cp.server.ipaddress.ip_address", return_value=SimpleNamespace(is_loopback=False)):
             with self.assertRaises(ProtocolError) as error:
@@ -414,6 +462,22 @@ class NatholeIntegrationTests(unittest.TestCase):
                     if closing:
                         closing.join(5)
                     service.close()
+
+    def test_transport_stats_line_from_the_worker_parses_into_the_snapshot(self):
+        sys.path.insert(0, str(PROGRAM.parent))
+        try:
+            import nat4_rudp as rudp
+        finally:
+            sys.path.pop(0)
+        channel = rudp.ReliableUDP(("127.0.0.1", 1), "session", "0", "1", b"k" * 32, True, rate=0)
+        line = "[transport] stats " + " ".join("{}={}".format(name, value)
+                                              for name, value in channel.stats().items())
+        service = ServiceProcess(PROGRAM, Path("unused.json"))
+        service._observe(line)
+        transport = service.snapshot()["transport"]
+        self.assertEqual((transport["cwnd"], transport["inflight"]), (4.0, 0))
+        self.assertEqual((transport["window"], transport["chunk"]), (rudp.WINDOW, rudp.CHUNK))
+        self.assertIsNone(transport["srtt_ms"])
 
     def test_browser_enrolls_and_transfers_through_real_supervised_tunnel(self):
         sys.path.insert(0, str(PROGRAM.parent))

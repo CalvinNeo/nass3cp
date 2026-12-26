@@ -168,7 +168,50 @@
     if (typeof link.tunnel_sent === "number" && typeof link.tunnel_received === "number") {
       add("Last tunnel bytes", bytes(link.tunnel_sent) + " sent · " + bytes(link.tunnel_received) + " received");
     }
-    if (typeof link.retransmissions === "number") add("Retransmissions", String(link.retransmissions));
+    if (typeof link.retransmissions === "number") add("Last tunnel retransmissions", String(link.retransmissions));
+    const rate = value => (typeof value === "number" ? bytes(value) + "/s" : "");
+    const percent = value => (typeof value === "number" ? (value * 100).toFixed(2) + "%" : "");
+    const transport = link.transport;
+    if (transport && typeof transport === "object") {
+      if (typeof transport.cwnd === "number") add("Congestion window", transport.cwnd.toFixed(1) + " packets");
+      if (typeof transport.inflight === "number") {
+        add("In flight", transport.inflight + " packets" +
+          (typeof transport.window === "number" ? " of " + transport.window : ""));
+      }
+      if (typeof transport.srtt_ms === "number") add("Smoothed RTT", transport.srtt_ms.toFixed(1) + " ms");
+      if (typeof transport.rto_ms === "number") add("Retransmit timeout", transport.rto_ms.toFixed(0) + " ms");
+      if (typeof transport.retransmissions === "number") add("Retransmissions", String(transport.retransmissions));
+      add("Recent loss", percent(transport.loss));
+      if (typeof transport.sent_bps === "number" || typeof transport.received_bps === "number") {
+        add("Throughput", rate(transport.sent_bps) + " sent · " + rate(transport.received_bps) + " received");
+      }
+      if (typeof transport.tx_queue === "number" && typeof transport.rx_queue === "number") {
+        add("Queues", transport.tx_queue + " out · " + transport.rx_queue + " in");
+      }
+    }
+    const nas = link.nas;
+    if (nas && typeof nas === "object") {
+      const host = nas.host && typeof nas.host === "object" ? nas.host : {};
+      if (typeof host.cpu_percent === "number") add("NAS CPU", host.cpu_percent.toFixed(1) + "%");
+      if (Array.isArray(host.load)) add("NAS load", host.load.join(" / "));
+      if (typeof host.mem_percent === "number") add("NAS memory", host.mem_percent.toFixed(1) + "%");
+      const workers = host.worker_cpu_percent;
+      if (workers && typeof workers === "object") {
+        const values = Object.keys(workers).map(key => workers[key]).filter(value => typeof value === "number");
+        if (values.length) add("NAS tunnel CPU", values.map(value => value.toFixed(1) + "%").join(", "));
+      }
+      const remote = nas.transport;
+      if (remote && typeof remote === "object") {
+        if (typeof remote.cwnd === "number") add("NAS congestion window", remote.cwnd.toFixed(1) + " packets");
+        if (typeof remote.inflight === "number") add("NAS in flight", remote.inflight + " packets");
+        if (typeof remote.srtt_ms === "number") add("NAS smoothed RTT", remote.srtt_ms.toFixed(1) + " ms");
+        if (typeof remote.retransmissions === "number") add("NAS retransmissions", String(remote.retransmissions));
+        add("NAS recent loss", percent(remote.loss));
+        if (typeof remote.sent_bps === "number" || typeof remote.received_bps === "number") {
+          add("NAS throughput", rate(remote.sent_bps) + " sent · " + rate(remote.received_bps) + " received");
+        }
+      }
+    }
     return fields;
   }
   function linkPlainText(fields) {
