@@ -89,10 +89,6 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4v16m-4-4 4 4 4-4M16 20V4m-4 4 4-4 4 4"/></svg>
             <span id="transfer-count" class="transfer-badge" hidden></span>
           </button>
-          <button id="folder-refresh" class="tool-button with-label" type="button" title="Refresh folder" aria-label="Refresh folder">
-            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg>
-            <span>Refresh folder</span>
-          </button>
         </div>
       </header>
       <div id="search-progress" class="search-panel" hidden>
@@ -137,7 +133,13 @@
     </section>
   </main>
   <dialog id="transfers-dialog" class="transfers-drawer" aria-labelledby="transfers-title">
-    <header class="drawer-heading"><div><h2 id="transfers-title">Transfers</h2><p class="note">Uploads and downloads in this session</p></div><button id="transfers-close" class="tool-button" type="button" aria-label="Close transfers" autofocus><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button></header>
+    <header class="drawer-heading">
+      <div><h2 id="transfers-title">Transfers</h2><p class="note">Uploads and downloads in this session</p></div>
+      <div class="drawer-actions">
+        <button id="transfers-close" class="tool-button" type="button" aria-label="Close transfers" autofocus><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
+        <button id="folder-refresh" class="tool-button with-label" type="button" title="Refresh folder" aria-label="Refresh folder"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg><span>Refresh folder</span></button>
+      </div>
+    </header>
     <div class="drawer-content">
       <p id="upload-error" role="alert" hidden></p>
       <p id="download-error" role="alert" hidden></p>

@@ -126,6 +126,7 @@ tr:hover .file-select, .file-select:checked, .file-select:focus-visible { opacit
 .transfers-drawer[open] { display: flex; flex-direction: column; }
 .transfers-drawer::backdrop { background: #222b3c25; }
 .drawer-heading { display: flex; align-items: flex-start; justify-content: space-between; padding: 24px; background: #fff; border-bottom: 1px solid var(--border); }
+.drawer-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .drawer-heading h2 { font-size: 18px; margin: 0; letter-spacing: -.3px; }
 .drawer-content { overflow: auto; padding: 20px; flex: 1; }
 .transfers-empty { padding: 100px 15px; text-align: center; color: #a3a9b4; }

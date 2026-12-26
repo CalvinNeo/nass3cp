@@ -279,9 +279,10 @@ class BrowserTests(unittest.TestCase):
         self.assertIn('id="folder-refresh"', page)
         self.assertIn("Refresh folder", page)
         self.assertNotIn('id="upload-refresh"', page)
-        # The button sits in the toolbar directly after Transfers, not in the drawer.
-        self.assertLess(page.index('id="transfers-toggle"'), page.index('id="folder-refresh"'))
-        self.assertLess(page.index('id="folder-refresh"'), page.index('id="search-progress"'))
+        # The button sits in the Transfers drawer title bar, right of the close button.
+        heading = page[page.index('class="drawer-heading"'):page.index('class="drawer-content"')]
+        self.assertLess(heading.index('id="transfers-close"'), heading.index('id="folder-refresh"'))
+        self.assertNotIn('id="folder-refresh"', page[:page.index('class="drawer-heading"')])
         with patch.object(self.server.uploads, "rescan",
                           return_value={"items": [], "scan": {"found": 0}}) as rescan:
             for invalid in ({}, dict(headers, Origin="https://attacker.test"),
