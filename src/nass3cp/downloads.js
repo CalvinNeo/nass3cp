@@ -203,6 +203,18 @@
         add("In flight", transport.inflight + " packets" +
           (typeof transport.window === "number" ? " of " + transport.window : ""));
       }
+      if (typeof transport.inflight_bytes === "number") add("In-flight bytes", bytes(transport.inflight_bytes));
+      if (typeof transport.chunk === "number") add("Packet size", transport.chunk + " B");
+      if (typeof transport.window === "number" && typeof transport.chunk === "number") {
+        add("Max in flight", transport.window + " packets · " + bytes(transport.window * transport.chunk));
+      }
+      if (typeof transport.queue === "number") add("Queue capacity", transport.queue + " packets");
+      if (typeof transport.sack_span === "number") add("Selective-ack span", transport.sack_span + " packets");
+      if (typeof transport.rate === "number") {
+        add("Pacing cap", transport.rate > 0 ? bytes(transport.rate) + "/s" : "none");
+      }
+      if (typeof transport.credit_limit === "number") add("Stream credit", bytes(transport.credit_limit));
+      if (typeof transport.keepalive === "number") add("Keepalive", transport.keepalive + " s");
       if (typeof transport.srtt_ms === "number") add("Smoothed RTT", transport.srtt_ms.toFixed(1) + " ms");
       if (typeof transport.rto_ms === "number") add("Retransmit timeout", transport.rto_ms.toFixed(0) + " ms");
       if (typeof transport.retransmissions === "number") add("Retransmissions", String(transport.retransmissions));
@@ -232,6 +244,18 @@
         if (typeof remote.srtt_ms === "number") add("NAS smoothed RTT", remote.srtt_ms.toFixed(1) + " ms");
         if (typeof remote.retransmissions === "number") add("NAS retransmissions", String(remote.retransmissions));
         add("NAS recent loss", percent(remote.loss));
+        if (typeof remote.chunk === "number" || typeof remote.window === "number") {
+          const parts = [];
+          if (typeof remote.chunk === "number") parts.push(remote.chunk + " B packets");
+          if (typeof remote.window === "number") parts.push("window " + remote.window);
+          if (typeof remote.sack_span === "number") parts.push("SACK " + remote.sack_span);
+          if (typeof remote.queue === "number") parts.push("queue " + remote.queue);
+          if (typeof remote.rate === "number") {
+            parts.push("pacing " + (remote.rate > 0 ? bytes(remote.rate) + "/s" : "none"));
+          }
+          if (typeof remote.credit_limit === "number") parts.push("credit " + bytes(remote.credit_limit));
+          add("NAS transport config", parts.join(" · "));
+        }
         if (typeof remote.sent_bps === "number" || typeof remote.received_bps === "number") {
           add("NAS throughput", rate(remote.sent_bps) + " sent · " + rate(remote.received_bps) + " received");
         }

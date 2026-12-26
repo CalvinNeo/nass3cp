@@ -1,3 +1,4 @@
+import asyncio
 import hashlib
 import http.client
 import io
@@ -184,7 +185,19 @@ class LinkStatusTests(unittest.TestCase):
         self.assertGreaterEqual(transport["sent_bps"], 0)
         service._observe("[transport] stats cwnd=2.0 inflight=1 window=256 chunk=1200 srtt_ms=5.7 "
                          "rttvar_ms=1.2 rto_ms=100.0 retransmissions=9 data_packets=1500 sent_bytes=1800000 "
-                         "received_bytes=900000 tx_queue=0 rx_queue=0 reorder=0 rejected=4 ignored=value")
+                         "received_bytes=900000 tx_queue=0 rx_queue=0 reorder=0 rejected=4 ignored=value "
+                         "cwnd_bytes=2400 inflight_bytes=1200 max_inflight_bytes=307200 sack_span=64 queue=512 "
+                         "rate=0 keepalive=5.0 idle_timeout=30.0 credit_limit=1048576 block=16384 "
+                         "max_streams=16 stats_interval=2.0")
+        transport = service.snapshot()["transport"]
+        self.assertEqual(transport["data_packets"], 1500)
+        self.assertEqual((transport["cwnd_bytes"], transport["inflight_bytes"]), (2400, 1200))
+        self.assertEqual((transport["max_inflight_bytes"], transport["sack_span"], transport["queue"]),
+                         (307200, 64, 512))
+        self.assertEqual((transport["rate"], transport["credit_limit"], transport["max_streams"]),
+                         (0, 1048576, 16))
+        # A line without every core field is ignored instead of half-updating the panel.
+        service._observe("[transport] stats cwnd=8.0 inflight=2 window=256 chunk=1200")
         self.assertEqual(service.snapshot()["transport"]["data_packets"], 1500)
         # A new tunnel starts with fresh counters, so stale rates never leak into it.
         service._observe("[tunnel] TUNNEL_READY listen=127.0.0.1:5000 mutual_TLS=true")
@@ -463,6 +476,28 @@ class NatholeIntegrationTests(unittest.TestCase):
                         closing.join(5)
                     service.close()
 
+    def test_send_side_tuning_only_lowers_the_built_in_limits(self):
+        sys.path.insert(0, str(PROGRAM.parent))
+        try:
+            import nat4_rudp as rudp
+        finally:
+            sys.path.pop(0)
+        tuned = rudp.ReliableUDP(("127.0.0.1", 1), "session", "0", "1", b"k" * 32, True, rate=0,
+                                 chunk=500, window=32, queue=64)
+        self.assertEqual((tuned.tx_chunk, tuned.tx_window, tuned.buffer), (500, 32, 64))
+        self.assertEqual(tuned.stats()["max_inflight_bytes"], 500 * 32)
+        asyncio.run(tuned.write(b"x" * 1200))
+        sizes = []
+        while not tuned.tx_queue.empty():
+            sizes.append(len(tuned.tx_queue.get_nowait()))
+        self.assertEqual(sizes, [500, 500, 200])
+        # Values above the built-in limits are clamped, so a peer never receives more
+        # than the protocol maximum.
+        larger = rudp.ReliableUDP(("127.0.0.1", 1), "session", "0", "1", b"k" * 32, True, rate=0,
+                                  chunk=rudp.CHUNK * 2, window=rudp.WINDOW * 2, queue=rudp.QUEUE * 2)
+        self.assertEqual((larger.tx_chunk, larger.tx_window), (rudp.CHUNK, rudp.WINDOW))
+        self.assertEqual(larger.buffer, rudp.QUEUE * 2)
+
     def test_transport_stats_line_from_the_worker_parses_into_the_snapshot(self):
         sys.path.insert(0, str(PROGRAM.parent))
         try:
@@ -477,6 +512,9 @@ class NatholeIntegrationTests(unittest.TestCase):
         transport = service.snapshot()["transport"]
         self.assertEqual((transport["cwnd"], transport["inflight"]), (4.0, 0))
         self.assertEqual((transport["window"], transport["chunk"]), (rudp.WINDOW, rudp.CHUNK))
+        self.assertEqual((transport["inflight_bytes"], transport["max_inflight_bytes"]),
+                         (0, rudp.WINDOW * rudp.CHUNK))
+        self.assertEqual((transport["sack_span"], transport["queue"]), (rudp.SACK_SPAN, rudp.QUEUE))
         self.assertIsNone(transport["srtt_ms"])
 
     def test_browser_enrolls_and_transfers_through_real_supervised_tunnel(self):

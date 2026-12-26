@@ -320,13 +320,18 @@ class ServiceProcess:
     _TRANSPORT_FIELDS = ("cwnd", "inflight", "window", "chunk", "srtt_ms", "rttvar_ms", "rto_ms",
                          "retransmissions", "data_packets", "sent_bytes", "received_bytes",
                          "tx_queue", "rx_queue", "reorder", "rejected")
+    # Configuration and derived fields that older workers do not report.
+    _TRANSPORT_OPTIONAL = ("cwnd_bytes", "inflight_bytes", "max_inflight_bytes", "sack_span", "queue",
+                           "rate", "keepalive", "idle_timeout", "credit_limit", "block",
+                           "max_streams", "stats_interval")
 
     def _observe_transport(self, fields: str) -> None:
         """Record one periodic transport sample and derive rates from the previous one."""
         values: Dict[str, Any] = {}
+        known = self._TRANSPORT_FIELDS + self._TRANSPORT_OPTIONAL
         for item in fields.split(" "):
             name, separator, raw = item.partition("=")
-            if not separator or name not in self._TRANSPORT_FIELDS:
+            if not separator or name not in known:
                 continue
             if raw == "None":
                 values[name] = None  # No round trip has been measured yet.
@@ -335,7 +340,7 @@ class ServiceProcess:
                 values[name] = int(raw) if raw.lstrip("-").isdigit() else float(raw)
             except ValueError:
                 continue
-        if len(values) != len(self._TRANSPORT_FIELDS):
+        if not all(name in values for name in self._TRANSPORT_FIELDS):
             return
         now = time.monotonic()
         previous = self.transport_sample

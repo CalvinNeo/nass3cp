@@ -436,6 +436,7 @@ class ScanDirect:
 
     def __init__(self, records, failure=None):
         self.records, self.failure, self.uploads = records, failure, []
+        self.discards, self.discard_result = [], True
 
     def download(self, path, destination, progress, cancel):
         if self.failure is not None:
@@ -450,6 +451,13 @@ class ScanDirect:
 
     def link_status(self):
         return {"state": "ready"}
+
+    def has_resume_state(self, path):
+        return False
+
+    def discard(self, path, key=None):
+        self.discards.append((path, key))
+        return self.discard_result
 
 
 def state_file(name, size):
@@ -521,6 +529,32 @@ class RescanTests(unittest.TestCase):
         manager.receive(identifier, io.BytesIO(b"nathole!"), self.SIZE)
         self.wait_for(manager, identifier, "complete")
         self.assertEqual(self.direct.uploads, [(self.path, self.MTIME_NS)])
+
+    def test_discard_deletes_the_stored_state_and_removes_the_entry(self):
+        manager = self.manager()
+        item = manager.rescan(self.FOLDER)["items"][0]
+        self.assertIs(item["stored"], True)
+        state = manager.discard(item["id"])
+        self.assertEqual(state["items"], [])
+        self.assertEqual(self.direct.discards, [(self.path, self.key)])
+
+    def test_discard_keeps_the_entry_when_the_nas_cannot_delete_it(self):
+        manager = self.manager()
+        self.direct.discard_result = False
+        identifier = manager.rescan(self.FOLDER)["items"][0]["id"]
+        with self.assertRaises(Exception) as error:
+            manager.discard(identifier)
+        self.assertEqual(getattr(error.exception, "status", None), 502)
+        self.assertEqual(manager.state()["items"][0]["status"], "interrupted")
+
+    def test_discard_rejects_active_completed_and_non_nathole_entries(self):
+        manager = self.manager()
+        identifier = manager.rescan(self.FOLDER)["items"][0]["id"]
+        manager.resume(identifier)
+        with self.assertRaises(Exception) as error:
+            manager.discard(identifier)
+        self.assertEqual(getattr(error.exception, "status", None), 409)
+        self.assertEqual(self.direct.discards, [])
 
     def test_rescan_skips_state_files_that_cannot_resume(self):
         wrong_key, broken_key = "b" * 32, "c" * 32

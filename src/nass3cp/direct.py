@@ -446,21 +446,38 @@ class DirectTransfers:
             raise
         return value if isinstance(value, dict) else None
 
-    def discard(self, path):
-        """Best-effort removal of the stored partial upload for one destination."""
-        key = self._resume_keys.pop(path, None)
+    def has_resume_state(self, path):
+        """Report whether this session knows a stored partial for one destination."""
+        return path in self._resume_keys
+
+    def discard(self, path, key=None):
+        """Delete the stored partial upload and its state file for one destination.
+
+        Returns True only when the NAS confirms the removal. A key from a folder
+        scan takes precedence over the key this session recorded while uploading.
+        """
+        recorded = self._resume_keys.pop(path, None)
+        key = key or recorded
         if key is None:
-            return
+            return False
+        # Opening the tunnel can wait for hole punching; keep a UI action bounded.
+        cancel = threading.Event()
+        timer = threading.Timer(10.0, cancel.set)
+        timer.start()
         try:
-            api = self.tunnel.endpoint(threading.Event())
+            api = self.tunnel.endpoint(cancel)
         except Exception:
-            return
+            return False
+        finally:
+            timer.cancel()
         try:
             url = api.base_url + "/v1/files/resume?" + urlencode({"path": path, "key": key}, errors="surrogatepass")
             request = Request(url, method="DELETE", headers={"Authorization": "Bearer " + api.password})
-            api.opener.open(request, timeout=30).close()
+            with api.opener.open(request, timeout=30) as response:
+                value = json.loads(response.read(65537).decode("utf-8"))
+            return isinstance(value, dict) and value.get("status") == "discarded"
         except Exception:
-            pass
+            return False
 
     def upload(self, source, path, mtime_ns, progress, cancel):
         with self._connection(cancel, UploadCancelled, progress) as api:

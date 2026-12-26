@@ -17,6 +17,11 @@ NUMBERS = {
     "rate_kib": (0, 0, 10240),
     "port_min": (1024, 1, 65532),
     "port_max": (65535, 4, 65535),
+    # Send-side transport tuning. These can only lower the built-in limits, because a
+    # peer must still accept every packet this client sends.
+    "chunk": (1200, 500, 1200),
+    "window": (256, 16, 256),
+    "queue": (512, 64, 4096),
 }
 SETTINGS_LIMIT = 64 * 1024
 

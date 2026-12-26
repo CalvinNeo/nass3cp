@@ -8,7 +8,7 @@
   const problem = document.getElementById("settings-error");
   const strategy = document.getElementById("settings-strategy");
   const probes = document.getElementById("settings-probes");
-  const numbers = ["fanout", "pps", "rate_kib", "port_min", "port_max"];
+  const numbers = ["fanout", "pps", "rate_kib", "port_min", "port_max", "chunk", "window", "queue"];
 
   function show(message) {
     problem.textContent = message;
