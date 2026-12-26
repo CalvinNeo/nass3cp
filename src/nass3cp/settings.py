@@ -17,11 +17,13 @@ NUMBERS = {
     "rate_kib": (0, 0, 10240),
     "port_min": (1024, 1, 65532),
     "port_max": (65535, 4, 65535),
-    # Send-side transport tuning. These can only lower the built-in limits, because a
-    # peer must still accept every packet this client sends.
-    "chunk": (1200, 500, 1200),
-    "window": (256, 16, 256),
+    # Preferred transport values for what this client sends. Both peers exchange their
+    # receive limits when a tunnel starts and the smaller value wins, so raising one
+    # side alone never sends packets the other side would drop.
+    "chunk": (1200, 500, 1370),
+    "window": (256, 16, 1024),
     "queue": (512, 64, 4096),
+    "credit": (1048576, 65536, 16777216),
 }
 SETTINGS_LIMIT = 64 * 1024
 

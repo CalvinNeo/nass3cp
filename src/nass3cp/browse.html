@@ -181,13 +181,15 @@
           <input id="settings-port_min" name="port_min" type="number" inputmode="numeric">
           <label for="settings-port_max">Port range end</label>
           <input id="settings-port_max" name="port_max" type="number" inputmode="numeric">
-          <p class="note">Packet size, packets in flight and buffers only lower the built-in limits, and they apply to what this client sends. The NAS keeps its own values, so downloads follow the NAS side.</p>
+          <p class="note">Packet size and packets in flight are preferences for what this client sends. Both peers exchange their limits when a tunnel starts and the smaller value wins, so raising one side alone never sends packets the other side would drop.</p>
           <label for="settings-chunk">Packet size in bytes</label>
           <input id="settings-chunk" name="chunk" type="number" inputmode="numeric">
           <label for="settings-window">Packets in flight</label>
           <input id="settings-window" name="window" type="number" inputmode="numeric">
           <label for="settings-queue">Buffer size in packets</label>
           <input id="settings-queue" name="queue" type="number" inputmode="numeric">
+          <label for="settings-credit">Stream credit in bytes</label>
+          <input id="settings-credit" name="credit" type="number" inputmode="numeric">
           <label for="settings-probes">Probes (three IPv4:port endpoints, comma separated)</label>
           <input id="settings-probes" name="probes" type="text" placeholder="203.0.113.1:40000, 203.0.113.2:40001, 203.0.113.3:40002">
           <p id="settings-error" class="download-problem" role="alert" hidden></p>

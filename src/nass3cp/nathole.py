@@ -323,7 +323,8 @@ class ServiceProcess:
     # Configuration and derived fields that older workers do not report.
     _TRANSPORT_OPTIONAL = ("cwnd_bytes", "inflight_bytes", "max_inflight_bytes", "sack_span", "queue",
                            "rate", "keepalive", "idle_timeout", "credit_limit", "block",
-                           "max_streams", "stats_interval")
+                           "max_streams", "stats_interval", "peer_chunk", "peer_window",
+                           "rx_chunk", "rx_window", "credit", "peer_credit", "rx_credit")
 
     def _observe_transport(self, fields: str) -> None:
         """Record one periodic transport sample and derive rates from the previous one."""

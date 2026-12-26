@@ -197,11 +197,22 @@
         add("Max in flight", transport.window + " packets · " + bytes(transport.window * transport.chunk));
       }
       if (typeof transport.queue === "number") add("Queue capacity", transport.queue + " packets");
+      if (typeof transport.peer_chunk === "number" || typeof transport.peer_window === "number") {
+        add("Peer limits", (typeof transport.peer_chunk === "number" ? transport.peer_chunk + " B packets" : "") +
+          (typeof transport.peer_window === "number" ? " · window " + transport.peer_window : "") +
+          (typeof transport.peer_credit === "number" ? " · credit " + bytes(transport.peer_credit) : ""));
+      }
+      if (typeof transport.rx_chunk === "number" || typeof transport.rx_window === "number") {
+        add("Accepts up to", (typeof transport.rx_chunk === "number" ? transport.rx_chunk + " B packets" : "") +
+          (typeof transport.rx_window === "number" ? " · window " + transport.rx_window : "") +
+          (typeof transport.rx_credit === "number" ? " · credit " + bytes(transport.rx_credit) : ""));
+      }
       if (typeof transport.sack_span === "number") add("Selective-ack span", transport.sack_span + " packets");
       if (typeof transport.rate === "number") {
         add("Pacing cap", transport.rate > 0 ? bytes(transport.rate) + "/s" : "none");
       }
-      if (typeof transport.credit_limit === "number") add("Stream credit", bytes(transport.credit_limit));
+      if (typeof transport.credit === "number") add("Stream credit", bytes(transport.credit));
+      else if (typeof transport.credit_limit === "number") add("Stream credit", bytes(transport.credit_limit));
       if (typeof transport.keepalive === "number") add("Keepalive", transport.keepalive + " s");
       if (typeof transport.srtt_ms === "number") add("Smoothed RTT", transport.srtt_ms.toFixed(1) + " ms");
       if (typeof transport.rto_ms === "number") add("Retransmit timeout", transport.rto_ms.toFixed(0) + " ms");

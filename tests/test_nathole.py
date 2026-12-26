@@ -476,7 +476,7 @@ class NatholeIntegrationTests(unittest.TestCase):
                         closing.join(5)
                     service.close()
 
-    def test_send_side_tuning_only_lowers_the_built_in_limits(self):
+    def test_configured_values_are_preferences_negotiated_against_the_peer(self):
         sys.path.insert(0, str(PROGRAM.parent))
         try:
             import nat4_rudp as rudp
@@ -484,19 +484,36 @@ class NatholeIntegrationTests(unittest.TestCase):
             sys.path.pop(0)
         tuned = rudp.ReliableUDP(("127.0.0.1", 1), "session", "0", "1", b"k" * 32, True, rate=0,
                                  chunk=500, window=32, queue=64)
+        # A lower preference sends smaller packets, but never accepts less than the baseline.
         self.assertEqual((tuned.tx_chunk, tuned.tx_window, tuned.buffer), (500, 32, 64))
+        self.assertEqual((tuned.rx_chunk, tuned.rx_window), (rudp.CHUNK, rudp.WINDOW))
         self.assertEqual(tuned.stats()["max_inflight_bytes"], 500 * 32)
         asyncio.run(tuned.write(b"x" * 1200))
         sizes = []
         while not tuned.tx_queue.empty():
             sizes.append(len(tuned.tx_queue.get_nowait()))
         self.assertEqual(sizes, [500, 500, 200])
-        # Values above the built-in limits are clamped, so a peer never receives more
-        # than the protocol maximum.
+        # A larger preference raises what this side accepts, but sending waits for the peer.
         larger = rudp.ReliableUDP(("127.0.0.1", 1), "session", "0", "1", b"k" * 32, True, rate=0,
-                                  chunk=rudp.CHUNK * 2, window=rudp.WINDOW * 2, queue=rudp.QUEUE * 2)
+                                  chunk=rudp.MAX_CHUNK + 100, window=rudp.MAX_WINDOW, queue=rudp.QUEUE * 2,
+                                  credit=rudp.MAX_CREDIT + 1)
+        self.assertEqual((larger.rx_chunk, larger.rx_window), (rudp.MAX_CHUNK, rudp.MAX_WINDOW))
         self.assertEqual((larger.tx_chunk, larger.tx_window), (rudp.CHUNK, rudp.WINDOW))
+        self.assertEqual((larger.rx_credit, larger.tx_credit), (rudp.MAX_CREDIT, rudp.CREDIT_LIMIT))
         self.assertEqual(larger.buffer, rudp.QUEUE * 2)
+        self.assertEqual(larger._advertisement(),
+                         ((rudp.MAX_CREDIT >> 10) << 48) | (rudp.HELLO_TAG << 32)
+                         | (rudp.MAX_CHUNK << 16) | rudp.MAX_WINDOW)
+        larger._learn_peer(((rudp.MAX_CREDIT >> 10) << 48) | (rudp.HELLO_TAG << 32)
+                           | (rudp.MAX_CHUNK << 16) | rudp.MAX_WINDOW)
+        self.assertEqual((larger.tx_chunk, larger.tx_window, larger.tx_credit),
+                         (rudp.MAX_CHUNK, rudp.MAX_WINDOW, rudp.MAX_CREDIT))
+        # The smaller advertised limit wins in each direction.
+        larger._learn_peer((512 << 48) | (rudp.HELLO_TAG << 32) | (1000 << 16) | 64)
+        self.assertEqual((larger.tx_chunk, larger.tx_window, larger.tx_credit), (1000, 64, 512 * 1024))
+        # An older peer puts a plain selective-ack mask in that field and changes nothing.
+        larger._learn_peer(0)
+        self.assertEqual((larger.tx_chunk, larger.tx_window, larger.tx_credit), (1000, 64, 512 * 1024))
 
     def test_transport_stats_line_from_the_worker_parses_into_the_snapshot(self):
         sys.path.insert(0, str(PROGRAM.parent))
@@ -515,6 +532,7 @@ class NatholeIntegrationTests(unittest.TestCase):
         self.assertEqual((transport["inflight_bytes"], transport["max_inflight_bytes"]),
                          (0, rudp.WINDOW * rudp.CHUNK))
         self.assertEqual((transport["sack_span"], transport["queue"]), (rudp.SACK_SPAN, rudp.QUEUE))
+        self.assertEqual(transport["credit"], rudp.CREDIT_LIMIT)
         self.assertIsNone(transport["srtt_ms"])
 
     def test_browser_enrolls_and_transfers_through_real_supervised_tunnel(self):
