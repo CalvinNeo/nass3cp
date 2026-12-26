@@ -346,9 +346,13 @@ class BrowserHandler(BaseHTTPRequestHandler):
                     self._json(202, self.browser.uploads.enqueue(body))
                 else:
                     match = re.fullmatch(r"/api/uploads/([0-9a-f]{32})/cancel", self.path)
+                    if match:
+                        self._json(200, self.browser.uploads.cancel(match.group(1)))
+                        return
+                    match = re.fullmatch(r"/api/uploads/([0-9a-f]{32})/resume", self.path)
                     if not match:
                         raise UploadError(404, "Upload endpoint not found.")
-                    self._json(200, self.browser.uploads.cancel(match.group(1)))
+                    self._json(200, self.browser.uploads.resume(match.group(1)))
                 return
             if is_download:
                 if self.path == "/api/downloads":

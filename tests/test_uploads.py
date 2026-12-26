@@ -351,6 +351,48 @@ class UploadTests(unittest.TestCase):
         self.wait_for(manager, direct, "complete")
         self.assertEqual(finished, ["/share/direct.bin"])
 
+    def test_resume_reopens_the_same_entry_instead_of_creating_a_task(self):
+        manager = self.manager()
+        identifier = self.enqueue(manager)
+        self.fail_commit = True
+        manager.receive(identifier, io.BytesIO(b"abcdefghijkl"), 12)
+        self.wait_for(manager, identifier, "failed")
+        self.fail_commit = False
+        state = manager.resume(identifier)
+        self.assertEqual(len(state["items"]), 1)
+        item = state["items"][0]
+        self.assertEqual((item["id"], item["status"], item["phase"], item["error"]),
+                         (identifier, "waiting", "Waiting for local file", None))
+        manager.receive(identifier, io.BytesIO(b"abcdefghijkl"), 12)
+        self.wait_for(manager, identifier, "complete")
+        self.assertEqual(len(manager.state()["items"]), 1)
+        self.assertEqual(self.saved["/share/报告 & #.txt"], b"abcdefghijkl")
+
+    def test_resume_after_cancellation_uploads_again(self):
+        manager = self.manager()
+        identifier = self.enqueue(manager)
+        manager.cancel(identifier)
+        self.wait_for(manager, identifier, "cancelled")
+        manager.resume(identifier)
+        manager.receive(identifier, io.BytesIO(b"abcdefghijkl"), 12)
+        self.wait_for(manager, identifier, "complete")
+        self.assertEqual(self.saved["/share/报告 & #.txt"], b"abcdefghijkl")
+
+    def test_resume_rejects_active_completed_and_unknown_entries(self):
+        manager = self.manager()
+        identifier = self.enqueue(manager)
+        with self.assertRaises(UploadError) as caught:
+            manager.resume(identifier)
+        self.assertEqual(caught.exception.status, 409)
+        manager.receive(identifier, io.BytesIO(b"abcdefghijkl"), 12)
+        self.wait_for(manager, identifier, "complete")
+        with self.assertRaises(UploadError) as caught:
+            manager.resume(identifier)
+        self.assertEqual(caught.exception.status, 409)
+        with self.assertRaises(UploadError) as caught:
+            manager.resume("f" * 32)
+        self.assertEqual(caught.exception.status, 404)
+
     def test_progress_callback_cancellation_before_commit_cannot_save_on_nas(self):
         api = self.factory()
         event = threading.Event()

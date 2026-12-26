@@ -253,21 +253,23 @@ class DirectFileTests(unittest.TestCase):
     def resume_put(self, path, key, offset, declared, sent, digest, mtime_ns=0):
         """Send a resumable upload that declares `declared` bytes but only sends `sent`."""
         connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=10)
-        connection.putrequest("PUT", "/v1/files?" + urlencode({"path": path}))
-        connection.putheader("Authorization", "Bearer test-password")
-        connection.putheader("Content-Length", str(declared))
-        connection.putheader("X-Nass3cp-SHA256", digest)
-        connection.putheader("X-Nass3cp-Mtime-Ns", str(mtime_ns))
-        connection.putheader("X-Nass3cp-Resume-Key", key)
-        connection.putheader("X-Nass3cp-Resume-Offset", str(offset))
-        connection.endheaders()
-        connection.send(sent)
-        connection.sock.shutdown(1)
-        response = connection.getresponse()
-        status = response.status
-        response.read()
-        connection.close()
-        return status
+        try:
+            connection.putrequest("PUT", "/v1/files?" + urlencode({"path": path}))
+            connection.putheader("Authorization", "Bearer test-password")
+            connection.putheader("Content-Length", str(declared))
+            connection.putheader("X-Nass3cp-SHA256", digest)
+            connection.putheader("X-Nass3cp-Mtime-Ns", str(mtime_ns))
+            connection.putheader("X-Nass3cp-Resume-Key", key)
+            connection.putheader("X-Nass3cp-Resume-Offset", str(offset))
+            connection.endheaders()
+            connection.send(sent)
+            connection.sock.shutdown(1)
+            response = connection.getresponse()
+            status = response.status
+            response.read()
+            return status
+        finally:
+            connection.close()
 
     def test_interrupted_resumable_upload_keeps_the_part_and_resumes(self):
         payload = bytes(range(256)) * 4096

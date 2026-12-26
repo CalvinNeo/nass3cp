@@ -99,8 +99,30 @@
     retry.addEventListener("click", async () => {
       const file = localFiles.get(item.id);
       const destination = item.path.slice(0, item.path.lastIndexOf("/")) || "/";
+      if (item.transport === "nathole") {
+        // Resume this same queue entry instead of creating a new upload task.
+        retry.disabled = true;
+        try {
+          await request("/api/uploads/" + item.id + "/resume", {});
+          cancelling.delete(item.id);
+          if (file) {
+            localFiles.set(item.id, file);
+            showError("");
+            refresh();
+          } else {
+            pending = {id: item.id, name: item.name, size: item.size, transport: item.transport};
+            const choice = document.getElementById("upload-transport");
+            if (choice) choice.value = item.transport;
+            document.getElementById("transfers-dialog").close();
+            document.getElementById("upload-tools").open = true;
+            chooser.click();
+          }
+        } catch (problem) { showError(problem.message); }
+        finally { retry.disabled = false; }
+        return;
+      }
       if (!file) {
-        // Keep the destination and method, so the chosen file resumes the same transfer.
+        // Keep the destination and method, so the chosen file retries the same transfer.
         pending = {folder: destination, transport: item.transport};
         const choice = document.getElementById("upload-transport");
         if (choice) choice.value = item.transport;
@@ -366,7 +388,20 @@
     try {
       const target = pending || {folder, transport: undefined};
       pending = null;
-      await queue([...chooser.files], target.folder, target.transport);
+      if (target.id) {
+        // A resumed entry takes the same file again; it never becomes a new task.
+        const chosen = [...chooser.files].find(value => value.name === target.name && value.size === target.size);
+        if (!chosen) {
+          showError("Choose the same file again: " + target.name);
+          return;
+        }
+        localFiles.set(target.id, chosen);
+        cancelling.delete(target.id);
+        showError("");
+        refresh();
+      } else {
+        await queue([...chooser.files], target.folder, target.transport);
+      }
       chooser.value = "";
       document.getElementById("upload-tools").open = false;
       document.dispatchEvent(new Event("nass3cp:show-transfers"));

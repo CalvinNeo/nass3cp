@@ -323,6 +323,27 @@ class UploadManager:
                 self._condition.notify_all()
             return self.state()
 
+    def resume(self, identifier: str) -> Dict[str, Any]:
+        """Reopen a failed or cancelled entry so the same task can be retried."""
+        with self._condition:
+            item = self._item(identifier)
+            if self._closed:
+                raise UploadError(503, "The local browser service is closing.")
+            if item.status == "complete":
+                raise UploadError(409, "A completed upload cannot be resumed.")
+            if item.status not in TERMINAL:
+                raise UploadError(409, "This upload has not finished yet.")
+            item.status, item.phase = "waiting", "Waiting for local file"
+            item.error = None
+            item.received = item.sent = 0
+            item.started = item.finished = None
+            item.cancelled = threading.Event()
+            item.transfer_id = None
+            item.abort_started = False
+            item.directory = None
+            self._condition.notify_all()
+            return self.state()
+
     def stop(self) -> None:
         with self._condition:
             self._closed = True
