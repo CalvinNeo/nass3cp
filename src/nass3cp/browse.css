@@ -33,8 +33,14 @@ svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width:
 .connection-label { display: flex; align-items: center; gap: 7px; color: #646972; font-size: 11px; }
 .connection code { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font: inherit; }
 .status-dot { width: 6px; height: 6px; background: #67a685; border-radius: 50%; }
-.view-help { color: #7c8089; font-size: 11px; }
-.view-help summary { cursor: pointer; }
+.settings-toggle { background: none; border: 0; padding: 0; color: #7c8089; font: inherit; font-size: 11px; cursor: pointer; }
+.settings-toggle:hover { color: #4c5058; }
+.settings-tabs { display: flex; gap: 6px; margin-bottom: 12px; }
+.settings-tab { background: none; border: 1px solid var(--border); border-radius: 999px; padding: 4px 10px; font-size: 11px; color: #646972; cursor: pointer; }
+.settings-tab[aria-selected="true"] { border-color: #8b8e96; color: #2b2f36; }
+.settings-form { display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
+.settings-form label { color: #646972; margin-top: 8px; }
+.settings-form input, .settings-form select { padding: 6px 8px; border: 1px solid var(--border); border-radius: 6px; font: inherit; }
 .help-content { font-size: 11px; line-height: 1.65; }
 .explorer { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .toolbar { position: relative; z-index: 3; display: flex; align-items: center; gap: 18px; min-height: 70px; padding: 12px 23px; border-bottom: 1px solid var(--border); background: #fafafb; flex-shrink: 0; }

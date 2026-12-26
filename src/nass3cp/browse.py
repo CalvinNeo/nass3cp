@@ -18,13 +18,16 @@ from typing import Any, Dict, Mapping, Optional
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
+from . import settings as tunnel_settings
 from .client import ApiClient, _human_bytes, list_remote_page
 from .downloads import DownloadError, DownloadManager
-from .errors import AuthenticationError, DownloadCancelled, Nass3cpError
+from .errors import AuthenticationError, ConfigError, DownloadCancelled, Nass3cpError
 from .uploads import UploadError, UploadManager
 
 
 PAGE_SIZE = 100
+# A closed tab or an aborted fetch leaves nobody to answer; treat it as a normal end.
+_CLIENT_GONE = (ConnectionError, TimeoutError)
 _KINDS = {"directory": "Folder", "file": "File", "symlink": "Symbolic link", "other": "Other"}
 
 
@@ -187,6 +190,7 @@ class BrowserServer(ThreadingHTTPServer):
         self.search_script = resources.read_binary("nass3cp", "browse.js")
         self.download_script = resources.read_binary("nass3cp", "downloads.js")
         self.upload_script = resources.read_binary("nass3cp", "uploads.js")
+        self.settings_script = resources.read_binary("nass3cp", "settings.js")
         capabilities = capabilities if isinstance(capabilities, dict) else {}
         offered = capabilities.get("transports", ["s3"])
         if not isinstance(offered, list) or not all(isinstance(item, str) for item in offered):
@@ -258,8 +262,12 @@ class BrowserHandler(BaseHTTPRequestHandler):
         self, status: int, body: bytes, content_type: str = "text/html; charset=utf-8",
         headers: Optional[Dict[str, str]] = None,
     ) -> None:
-        self._headers(status, len(body), content_type, headers)
-        self.wfile.write(body)
+        try:
+            self._headers(status, len(body), content_type, headers)
+            self.wfile.write(body)
+        except _CLIENT_GONE:
+            # The browser went away while the response was being written.
+            self.close_connection = True
 
     def _headers(self, status: int, length: int, content_type: str,
                  headers: Optional[Dict[str, str]] = None) -> None:
@@ -327,7 +335,9 @@ class BrowserHandler(BaseHTTPRequestHandler):
         # Custom headers and same-origin checks protect all actions.
         is_download = self.path.startswith("/api/downloads")
         is_upload = self.path.startswith("/api/uploads")
-        action = "upload" if is_upload else "download" if is_download else "search"
+        is_settings = self.path == "/api/settings"
+        action = ("upload" if is_upload else "download" if is_download
+                  else "settings" if is_settings else "search")
         if (self.headers.get("X-Nass3cp-Request") != action
                 or self.headers.get_content_type() != "application/json"):
             self._json(403, {"error": "Requests must come from this page."})
@@ -341,6 +351,15 @@ class BrowserHandler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             if not isinstance(body, dict):
                 raise ValueError("invalid request body")
+            if is_settings:
+                try:
+                    values = tunnel_settings.validate(body)
+                except ConfigError as exc:
+                    self._json(400, {"error": str(exc)})
+                    return
+                self._json(200, {"nathole": tunnel_settings.save(values),
+                                 "describe": tunnel_settings.describe()})
+                return
             if is_upload:
                 if self.path == "/api/uploads":
                     self._json(202, self.browser.uploads.enqueue(body))
@@ -392,6 +411,8 @@ class BrowserHandler(BaseHTTPRequestHandler):
                         return
                     value = self.browser.api.cancel_search(match.group(1))
                 self._json(200, value)
+        except _CLIENT_GONE:
+            self.close_connection = True
         except (ValueError, UnicodeError):
             self._json(400, {"error": "Invalid request."})
         except (DownloadError, UploadError) as exc:
@@ -402,8 +423,9 @@ class BrowserHandler(BaseHTTPRequestHandler):
     def do_PUT(self) -> None:
         try:
             self._upload_file()
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
-            pass  # An interrupted upload is cleaned up by the upload manager.
+        except _CLIENT_GONE:
+            # An interrupted upload is cleaned up by the upload manager.
+            self.close_connection = True
 
     def _upload_file(self) -> None:
         if not self._local_request():
@@ -426,6 +448,8 @@ class BrowserHandler(BaseHTTPRequestHandler):
                 raise UploadError(400, "A single valid Content-Length is required.")
             value = self.browser.uploads.receive(match.group(1), self.rfile, int(lengths[0]))
             self._json(202, value)
+        except _CLIENT_GONE:
+            self.close_connection = True
         except UploadError as exc:
             self._json(exc.status, {"error": str(exc)})
         except (Nass3cpError, OSError) as exc:
@@ -456,8 +480,9 @@ class BrowserHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         try:
             self._get()
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
-            pass  # A closed tab must not interrupt the CLI session.
+        except _CLIENT_GONE:
+            # A closed tab must not interrupt the CLI session.
+            self.close_connection = True
 
     def _get(self) -> None:
         if not self._local_request():
@@ -495,6 +520,13 @@ class BrowserHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/uploads.js":
             self._send(200, self.browser.upload_script, "text/javascript; charset=utf-8")
+            return
+        if parsed.path == "/settings.js":
+            self._send(200, self.browser.settings_script, "text/javascript; charset=utf-8")
+            return
+        if parsed.path == "/api/settings":
+            self._json(200, {"nathole": tunnel_settings.load(),
+                             "describe": tunnel_settings.describe()})
             return
         if parsed.path == "/api/uploads":
             self._json(200, self.browser.uploads.state())

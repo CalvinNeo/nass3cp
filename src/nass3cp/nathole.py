@@ -18,6 +18,7 @@ import time
 from typing import Any, Dict, Optional
 from urllib.parse import urlsplit
 
+from . import settings as tunnel_settings
 from .config import NatholeConfig
 from .errors import ConfigError, Nass3cpError
 
@@ -686,10 +687,11 @@ class ClientTunnel:
             remove_private_tree(folder / "nas", folder)
         self.room = profile["room"]
         config_file = folder / ("session-" + secrets.token_hex(8) + ".json")
-        # rate_kib 0 asks the tunnel worker for no pacing cap; its congestion window still bounds it.
-        configuration = {"version": 1, "peers": [{"name": "nas", "role": "connect",
-                         "server": self.info["coordinator"], "room": profile["room"], "id": "client",
-                         "keys": str(keys), "listen": "127.0.0.1:0", "rate_kib": 0}]}
+        peer = {"name": "nas", "role": "connect", "server": self.info["coordinator"],
+                "room": profile["room"], "id": "client", "keys": str(keys), "listen": "127.0.0.1:0"}
+        # Stored settings apply to this new hole only; existing tunnels keep theirs.
+        tunnel_settings.apply_to_peer(peer)
+        configuration = {"version": 1, "peers": [peer]}
         write_private(config_file, json.dumps(configuration))
         self.service = ServiceProcess(self.program, config_file)
         try:

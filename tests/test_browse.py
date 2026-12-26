@@ -2,13 +2,14 @@ import http.client
 import io
 import json
 import threading
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from http.cookies import SimpleCookie
 from urllib.parse import parse_qs, urlencode, urlsplit
 from unittest.mock import Mock, patch
 
-from nass3cp.browse import BrowserServer, PAGE_SIZE, run_browser
+from nass3cp.browse import BrowserHandler, BrowserServer, PAGE_SIZE, run_browser
 from nass3cp.errors import AuthenticationError, ProtocolError
 
 
@@ -296,6 +297,20 @@ class BrowserTests(unittest.TestCase):
             self.assertEqual(json.loads(value)["scan"], {"found": 0})
             rescan.assert_called_once_with("/share")
         self.assertEqual(self.request("/api/uploads/rescan", headers, "POST", "[]")[0], 400)
+
+    def test_aborted_response_write_stays_quiet_and_keeps_the_session(self):
+        self.login()
+        headers = {"Content-Type": "application/json", "X-Nass3cp-Request": "upload"}
+        body = json.dumps({"path": "/share"})
+        with patch.object(self.server.uploads, "rescan", return_value={"items": [], "scan": {"found": 0}}), \
+                patch.object(BrowserHandler, "_headers", side_effect=ConnectionAbortedError(10053, "aborted")), \
+                patch.object(self.server, "handle_error") as handle_error:
+            with self.assertRaises((http.client.RemoteDisconnected, ConnectionError)):
+                self.request("/api/uploads/rescan", headers, "POST", body)
+            time.sleep(0.2)
+            handle_error.assert_not_called()
+        # The session keeps working after the browser went away.
+        self.assertEqual(self.request("/api/downloads")[0], 200)
 
     def test_search_proxy_requires_session_and_same_origin_json_requests(self):
         identifier = "a" * 32

@@ -33,6 +33,8 @@ from .s3 import S3Relay
 
 LOG = logging.getLogger("nass3cp.server")
 TRANSFER_ID = re.compile(r"^[0-9a-f]{32}$")
+# A client that closed the connection leaves nobody to answer; treat it as a normal end.
+CLIENT_GONE = (ConnectionError, TimeoutError)
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 PUBLIC_FIELDS = (
     "id",
@@ -1705,13 +1707,17 @@ class RequestHandler(BaseHTTPRequestHandler):
     def _send_json(self, status: int, value: Mapping[str, Any]) -> None:
         # ASCII escaping also makes Unix filenames containing surrogate-escaped bytes safe to return.
         encoded = json.dumps(value, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
-        self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(encoded)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(encoded)
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(encoded)
+        except CLIENT_GONE:
+            # The client stopped reading, so no response can be delivered anymore.
+            self.close_connection = True
 
     def _error(self, error: ApiError) -> None:
         self._send_json(error.status, {"error": {"code": error.code, "message": error.message}})
@@ -1746,7 +1752,7 @@ class RequestHandler(BaseHTTPRequestHandler):
     def do_GET(self) -> None:
         try:
             self._handle_get()
-        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
+        except CLIENT_GONE:
             # The client stopped reading, so no response can be delivered anymore.
             self.close_connection = True
 
@@ -1809,7 +1815,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             raise ApiError(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
         except (ApiError, SearchError) as exc:
             self._error(exc)
-        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
+        except CLIENT_GONE:
             raise
         except Exception:
             LOG.exception("unhandled GET error")
@@ -1818,7 +1824,7 @@ class RequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         try:
             self._handle_post()
-        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
+        except CLIENT_GONE:
             # The client stopped reading, so no response can be delivered anymore.
             self.close_connection = True
 
@@ -1907,7 +1913,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             raise ApiError(HTTPStatus.NOT_FOUND, "not_found", "endpoint not found")
         except (ApiError, SearchError) as exc:
             self._error(exc)
-        except (BrokenPipeError, ConnectionResetError, TimeoutError, socket.timeout):
+        except CLIENT_GONE:
             raise
         except Exception:
             LOG.exception("unhandled POST error")
@@ -1924,7 +1930,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             receive_upload(self)
         except ApiError as exc:
             self._error(exc)
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+        except CLIENT_GONE:
             pass
         except (OSError, ValueError):
             self._error(ApiError(400, "upload_failed", "could not receive or save the file"))
@@ -1940,7 +1946,7 @@ class RequestHandler(BaseHTTPRequestHandler):
             discard_resume(self)
         except ApiError as exc:
             self._error(exc)
-        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+        except CLIENT_GONE:
             pass
         except (OSError, ValueError):
             self._error(ApiError(400, "upload_failed", "could not discard the partial upload"))
