@@ -269,6 +269,33 @@ class BrowserTests(unittest.TestCase):
         self.assertEqual(json.loads(response)["items"][0]["status"], "cancelled")
         self.assertEqual(self.api.mock_calls, [])
 
+    def test_folder_refresh_rescans_state_files_through_the_upload_route(self):
+        body = json.dumps({"path": "/share"})
+        headers = {"Content-Type": "application/json", "X-Nass3cp-Request": "upload"}
+        self.assertEqual(self.request("/api/uploads/rescan")[0], 403)
+        self.login()
+        status, _, page = self.request("/?path=%2Fshare")
+        self.assertEqual(status, 200)
+        self.assertIn('id="folder-refresh"', page)
+        self.assertIn("Refresh folder", page)
+        self.assertNotIn('id="upload-refresh"', page)
+        # The button sits in the toolbar directly after Transfers, not in the drawer.
+        self.assertLess(page.index('id="transfers-toggle"'), page.index('id="folder-refresh"'))
+        self.assertLess(page.index('id="folder-refresh"'), page.index('id="search-progress"'))
+        with patch.object(self.server.uploads, "rescan",
+                          return_value={"items": [], "scan": {"found": 0}}) as rescan:
+            for invalid in ({}, dict(headers, Origin="https://attacker.test"),
+                            dict(headers, **{"Sec-Fetch-Site": "cross-site"}),
+                            dict(headers, **{"X-Nass3cp-Request": "download"})):
+                with self.subTest(headers=invalid):
+                    self.assertEqual(self.request("/api/uploads/rescan", invalid, "POST", body)[0], 403)
+            rescan.assert_not_called()
+            status, _, value = self.request("/api/uploads/rescan", headers, "POST", body)
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(value)["scan"], {"found": 0})
+            rescan.assert_called_once_with("/share")
+        self.assertEqual(self.request("/api/uploads/rescan", headers, "POST", "[]")[0], 400)
+
     def test_search_proxy_requires_session_and_same_origin_json_requests(self):
         identifier = "a" * 32
         body = json.dumps({"path": "/share", "pattern": "报告.*", "regex": True})

@@ -1,4 +1,7 @@
+import hashlib
 import io
+import json
+import posixpath
 import tempfile
 import threading
 import time
@@ -7,7 +10,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from nass3cp import client
-from nass3cp.errors import ProtocolError, UploadCancelled
+from nass3cp.direct import resume_key
+from nass3cp.errors import Nass3cpError, ProtocolError, UploadCancelled
 from nass3cp.uploads import UploadError, UploadManager
 from test_client import PipelineUploadApi, fake_data_request
 
@@ -410,6 +414,165 @@ class UploadTests(unittest.TestCase):
                               progress_callback=progress, cancel_event=event)
         self.assertTrue(api.aborted)
         self.assertFalse(self.saved)
+
+
+class ScanApi:
+    """A NAS API stub that lists one folder and reports it as a directory."""
+
+    def __init__(self, folder, entries):
+        self.folder, self.entries = folder, entries
+
+    def path_info(self, path):
+        if path == self.folder:
+            return {"exists": True, "type": "directory"}
+        return {"exists": False}
+
+    def list_directory(self, path, cursor=0, limit=500):
+        return {"entries": self.entries[cursor:cursor + limit], "next_cursor": None}
+
+
+class ScanDirect:
+    """A nathole stub that serves stored state files and records resumed uploads."""
+
+    def __init__(self, records, failure=None):
+        self.records, self.failure, self.uploads = records, failure, []
+
+    def download(self, path, destination, progress, cancel):
+        if self.failure is not None:
+            raise self.failure
+        Path(destination).write_bytes(self.records[path])
+
+    def upload(self, source, path, mtime_ns, progress, cancel):
+        size = Path(source).stat().st_size
+        progress("waiting for nathole", 0, 0)
+        progress("upload via nathole", size, size)
+        self.uploads.append((path, mtime_ns))
+
+    def link_status(self):
+        return {"state": "ready"}
+
+
+def state_file(name, size):
+    return {"name": name, "type": "file", "size": size, "mtime_ns": 1_700_000_000_000_000_000}
+
+
+class RescanTests(unittest.TestCase):
+    FOLDER = "/share"
+    NAME = "movie.mkv"
+    SIZE = 8
+    MTIME_NS = 1_700_000_000_123_000_000
+    DIGEST = hashlib.sha256(b"nathole!").hexdigest()
+
+    def setUp(self):
+        self.path = posixpath.join(self.FOLDER, self.NAME)
+        self.key = resume_key(self.path, self.SIZE, self.MTIME_NS, self.DIGEST)
+        self.record = json.dumps({"path": self.path, "size": self.SIZE, "mtime_ns": self.MTIME_NS,
+                                  "sha256": self.DIGEST, "updated_at": 1.0}).encode("ascii")
+        self.records = {self.state_path(self.key): self.record}
+        self.entries = [state_file(self.state_name(self.key), len(self.record)),
+                        state_file(self.part_name(self.key), 4),
+                        state_file(self.NAME, 0)]
+
+    @staticmethod
+    def state_name(key):
+        return ".nass3cp-direct-%s.json" % key
+
+    @staticmethod
+    def part_name(key):
+        return ".nass3cp-direct-%s.part" % key
+
+    def state_path(self, key):
+        return posixpath.join(self.FOLDER, self.state_name(key))
+
+    def manager(self, entries=None, failure=None):
+        entries = self.entries if entries is None else entries
+        self.direct = ScanDirect(self.records, failure)
+        manager = UploadManager(lambda: ScanApi(self.FOLDER, entries), direct_transfers=self.direct,
+                                transports=("s3", "nathole"))
+        self.addCleanup(manager.stop)
+        return manager
+
+    def wait_for(self, manager, identifier, status):
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            item = next(item for item in manager.state()["items"] if item["id"] == identifier)
+            if item["status"] == status:
+                return item
+            time.sleep(0.01)
+        self.fail("upload did not reach %s: %r" % (status, manager.state()))
+
+    def test_rescan_rebuilds_an_interrupted_upload_and_resumes_the_same_entry(self):
+        manager = self.manager()
+        value = manager.rescan(self.FOLDER)
+        self.assertEqual(value["scan"], {"found": 1, "added": 1, "listed": 0, "skipped": 0,
+                                         "unreadable": 0, "truncated": False, "problem": None})
+        item = value["items"][0]
+        identifier = item["id"]
+        self.assertEqual((item["path"], item["name"], item["size"], item["mtime_ms"], item["transport"],
+                          item["status"], item["sent"]),
+                         (self.path, self.NAME, self.SIZE, self.MTIME_NS // 1_000_000, "nathole",
+                          "interrupted", 4))
+        self.assertIn("Interrupted", item["error"])
+        again = manager.rescan(self.FOLDER)
+        self.assertEqual((again["scan"]["added"], again["scan"]["listed"]), (0, 1))
+        self.assertEqual([entry["id"] for entry in again["items"]], [identifier])
+        state = manager.resume(identifier)
+        self.assertEqual((state["items"][0]["status"], state["items"][0]["sent"]), ("waiting", 4))
+        manager.receive(identifier, io.BytesIO(b"nathole!"), self.SIZE)
+        self.wait_for(manager, identifier, "complete")
+        self.assertEqual(self.direct.uploads, [(self.path, self.MTIME_NS)])
+
+    def test_rescan_skips_state_files_that_cannot_resume(self):
+        wrong_key, broken_key = "b" * 32, "c" * 32
+        outside = "/elsewhere/movie.mkv"
+        outside_key = resume_key(outside, self.SIZE, self.MTIME_NS, self.DIGEST)
+        self.records = dict(self.records)
+        self.records[self.state_path(wrong_key)] = self.record
+        self.records[self.state_path(outside_key)] = json.dumps(
+            {"path": outside, "size": self.SIZE, "mtime_ns": self.MTIME_NS,
+             "sha256": self.DIGEST}).encode("ascii")
+        self.records[self.state_path(broken_key)] = b"{not json"
+        entries = [state_file(self.state_name(wrong_key), len(self.record)),
+                   state_file(self.part_name(wrong_key), 4),
+                   state_file(self.state_name(outside_key), 200),
+                   state_file(self.part_name(outside_key), 4),
+                   state_file(self.state_name(broken_key), 9),
+                   state_file(self.part_name(broken_key), 4),
+                   state_file(self.state_name(self.key), len(self.record))]
+        manager = self.manager(entries)
+        value = manager.rescan(self.FOLDER)
+        self.assertEqual(value["items"], [])
+        self.assertEqual((value["scan"]["found"], value["scan"]["added"], value["scan"]["skipped"]),
+                         (4, 0, 4))
+
+    def test_rescan_needs_nathole_and_reports_state_files_it_cannot_read(self):
+        s3_only = UploadManager(lambda: ScanApi(self.FOLDER, self.entries))
+        self.addCleanup(s3_only.stop)
+        with self.assertRaises(UploadError) as caught:
+            s3_only.rescan("")
+        self.assertEqual(caught.exception.status, 400)
+        with self.assertRaises(UploadError) as caught:
+            s3_only.rescan(self.FOLDER)
+        self.assertEqual(caught.exception.status, 409)
+        with self.assertRaises(UploadError) as caught:
+            self.manager().rescan("/missing")
+        self.assertEqual(caught.exception.status, 400)
+
+        # A busy tunnel falls back to the S3 pipeline for the small state file.
+        manager = self.manager(failure=Nass3cpError("another direct file transfer is in progress"))
+        with patch("nass3cp.uploads.download") as pipeline:
+            pipeline.side_effect = lambda api, source, destination, *args, **kwargs: Path(
+                destination).write_bytes(self.record)
+            value = manager.rescan(self.FOLDER)
+        self.assertEqual(value["scan"]["added"], 1)
+        self.assertEqual(pipeline.call_count, 1)
+
+        # A state file that no channel can read is reported without failing the scan.
+        unreadable = self.manager(failure=Nass3cpError("another direct file transfer is in progress"))
+        with patch("nass3cp.uploads.download", side_effect=Nass3cpError("NAS refused the file transfer")):
+            value = unreadable.rescan(self.FOLDER)
+        self.assertEqual((value["items"], value["scan"]["added"], value["scan"]["unreadable"]), ([], 0, 1))
+        self.assertIn("NAS refused", value["scan"]["problem"])
 
 
 if __name__ == "__main__":

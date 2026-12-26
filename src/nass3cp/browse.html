@@ -89,6 +89,10 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4v16m-4-4 4 4 4-4M16 20V4m-4 4 4-4 4 4"/></svg>
             <span id="transfer-count" class="transfer-badge" hidden></span>
           </button>
+          <button id="folder-refresh" class="tool-button with-label" type="button" title="Refresh folder" aria-label="Refresh folder">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2 6M20 4v7h-7"/></svg>
+            <span>Refresh folder</span>
+          </button>
         </div>
       </header>
       <div id="search-progress" class="search-panel" hidden>
@@ -137,14 +141,15 @@
     <div class="drawer-content">
       <p id="upload-error" role="alert" hidden></p>
       <p id="download-error" role="alert" hidden></p>
+      <p id="rescan-status" class="note" role="status" hidden></p>
       <div id="transfers-empty" class="transfers-empty"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 4v16m-4-4 4 4 4-4M16 20V4m-4 4 4-4 4 4"/></svg><h3>No transfers yet</h3><p>Upload local files or select files to download.</p></div>
       <section id="uploads" class="downloads" aria-label="Uploads" hidden>
-        <div class="download-heading"><h2>Uploads</h2><a id="upload-refresh" class="button secondary" href="/">Refresh folder</a><span id="upload-summary" role="status"></span></div>
+        <div class="download-heading"><h2>Uploads</h2><span id="upload-summary" role="status"></span></div>
         <div class="table-scroll download-scroll"><table>
           <thead><tr><th scope="col">File / Destination</th><th scope="col">Status</th><th scope="col">Progress</th><th scope="col">Actions</th></tr></thead>
           <tbody id="upload-rows"></tbody>
         </table></div>
-        <p class="download-hint note">Keep this page open while local files are waiting or being received. Refresh the folder to see completed uploads.</p>
+        <p class="download-hint note">Keep this page open while local files are waiting or being received. Refresh folder rebuilds interrupted uploads stored in the current folder.</p>
       </section>
       <section id="downloads" class="downloads" aria-label="Downloads" hidden>
         <div class="download-heading"><h2>Downloads</h2><span id="download-summary"></span></div>

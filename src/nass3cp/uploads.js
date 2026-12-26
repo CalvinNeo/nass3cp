@@ -11,7 +11,9 @@
   const summary = document.getElementById("upload-summary");
   const rows = document.getElementById("upload-rows");
   const folder = form.dataset.path.replace(/^nas:/, "") || ".";
-  const terminal = new Set(["complete", "failed", "cancelled"]);
+  const terminal = new Set(["complete", "failed", "cancelled", "interrupted"]);
+  const rescan = document.getElementById("folder-refresh");
+  const scanStatus = document.getElementById("rescan-status");
   const views = new Map();
   const expanded = new Set();
   const localFiles = new Map();
@@ -23,7 +25,6 @@
   let generation = 0;
   let pollError = "";
   let pending = null; // folder and transport for a file that must be chosen again
-  document.getElementById("upload-refresh").href = "/?path=" + encodeURIComponent(folder);
 
   function showError(message, reveal = true) {
     error.textContent = message;
@@ -244,7 +245,7 @@
     const pending = data.items.filter(item => !terminal.has(item.status)).length;
     const completed = data.items.filter(item => item.status === "complete").length;
     panel.dataset.pending = pending;
-    panel.dataset.attention = data.items.some(item => item.status === "failed");
+    panel.dataset.attention = data.items.some(item => item.status === "failed" || item.status === "interrupted");
     document.dispatchEvent(new Event("nass3cp:transfers-changed"));
     summary.textContent = pending + " pending · " + completed + " uploaded · One file at a time per method";
     const ids = new Set(data.items.map(item => item.id));
@@ -280,7 +281,7 @@
       if (item.status === "verifying") view.bar.removeAttribute("value");
       view.cancel.hidden = terminal.has(item.status);
       view.cancel.disabled = item.status === "cancelling" || cancelling.has(item.id);
-      view.retry.hidden = !["failed", "cancelled"].includes(item.status);
+      view.retry.hidden = !["failed", "cancelled", "interrupted"].includes(item.status);
       view.retry.textContent = "Resume again";
       if (item.status === "complete") localFiles.delete(item.id);
       view.item = item;
@@ -359,6 +360,40 @@
     const version = ++generation;
     timer = setTimeout(() => poll(version), 100);
   }
+  function showScan(message) {
+    scanStatus.textContent = message;
+    scanStatus.hidden = !message;
+  }
+  async function rescanFolder() {
+    if (!rescan || rescan.disabled) return;
+    rescan.disabled = true;
+    rescan.setAttribute("aria-busy", "true");
+    showScan("Scanning this folder for interrupted uploads…");
+    document.dispatchEvent(new Event("nass3cp:show-transfers"));
+    try {
+      const data = await request("/api/uploads/rescan", {path: folder});
+      showError("");
+      render(data);
+      const scan = data.scan || {};
+      let message = scan.found ? "Found " + scan.found + " interrupted upload(s) in this folder: " +
+        (scan.added || 0) + " added, " + (scan.listed || 0) + " already listed, " +
+        (scan.skipped || 0) + " skipped." : "No interrupted uploads found in this folder.";
+      if (scan.unreadable) {
+        message += " " + scan.unreadable + " state file(s) could not be read" +
+          (scan.problem ? ": " + scan.problem : ".");
+      }
+      if (scan.truncated) message += " Only the first part of this folder was scanned.";
+      showScan(message);
+    } catch (problem) {
+      showScan("");
+      showError(problem.message);
+    } finally {
+      rescan.disabled = false;
+      rescan.removeAttribute("aria-busy");
+      document.dispatchEvent(new Event("nass3cp:show-transfers"));
+    }
+  }
+  if (rescan) rescan.addEventListener("click", rescanFolder);
   chooser.addEventListener("change", updateSelection);
   form.addEventListener("submit", async event => {
     event.preventDefault();

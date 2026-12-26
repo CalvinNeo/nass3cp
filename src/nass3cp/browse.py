@@ -344,6 +344,8 @@ class BrowserHandler(BaseHTTPRequestHandler):
             if is_upload:
                 if self.path == "/api/uploads":
                     self._json(202, self.browser.uploads.enqueue(body))
+                elif self.path == "/api/uploads/rescan":
+                    self._json(200, self.browser.uploads.rescan(body.get("path")))
                 else:
                     match = re.fullmatch(r"/api/uploads/([0-9a-f]{32})/cancel", self.path)
                     if match:

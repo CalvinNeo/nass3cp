@@ -1,5 +1,6 @@
 """Browser uploads with one staged file and the verified NAS upload pipeline."""
 
+import json
 import posixpath
 import re
 import secrets
@@ -9,16 +10,22 @@ import threading
 import time
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any, BinaryIO, Callable, Dict, Mapping, Optional
+from typing import Any, BinaryIO, Callable, Dict, Mapping, Optional, Tuple
 
-from .browserstate import remove_resume_directory, resume_directory, sweep_resume_root
-from .client import ApiClient, upload
-from .direct import link_snapshot
+from .browserstate import RateTracker, remove_resume_directory, resume_directory, sweep_resume_root
+from .client import ApiClient, download, list_remote_page, upload
+from .direct import link_snapshot, resume_key
 from .errors import Nass3cpError, ProtocolError, UploadCancelled
 
 
 MAX_FILES = 1000
-TERMINAL = ("complete", "cancelled", "failed")
+TERMINAL = ("complete", "cancelled", "failed", "interrupted")
+# A folder scan reads every page of one directory and a bounded number of state files.
+SCAN_PAGE_SIZE = 500
+SCAN_MAX_PAGES = 40
+SCAN_MAX_FILES = 50
+SCAN_MAX_STATE_BYTES = 64 * 1024
+STATE_NAME = re.compile(r"^\.nass3cp-direct-([0-9a-f]{32})\.json$")
 
 
 class UploadError(Nass3cpError):
@@ -43,6 +50,8 @@ class _Item:
         self.transfer_id: Optional[str] = None
         self.abort_started = False
         self.directory: Any = None
+        self.stored = 0
+        self.rate = RateTracker()
 
 
 class _TrackedApi:
@@ -84,12 +93,17 @@ class UploadManager:
             items = []
             for item in self._items.values():
                 elapsed = (item.finished or time.monotonic()) - item.started if item.started else 0
+                if item.transport == "nathole":
+                    # nathole rows show the current rate, not a lifetime average.
+                    speed = item.rate.speed(time.monotonic(), item.sent)
+                else:
+                    speed = int(item.sent / elapsed) if elapsed > 0 else 0
                 value = {
                     "id": item.id, "path": item.path, "name": item.name, "size": item.size,
                     "mtime_ms": item.mtime_ms, "status": item.status, "phase": item.phase,
                     "received": item.received, "sent": item.sent, "error": item.error,
                     "transport": item.transport,
-                    "bytes_per_second": int(item.sent / elapsed) if elapsed > 0 else 0,
+                    "bytes_per_second": speed,
                 }
                 if item.transport == "nathole":
                     link = link_snapshot(self.direct_transfers)
@@ -273,6 +287,7 @@ class UploadManager:
                     if label in ("upload to S3", "upload via nathole"):
                         item.status, item.phase = "uploading", "Uploading to NAS"
                         item.sent = max(0, min(completed, item.size))
+                        item.rate.add(time.monotonic(), item.sent)
                     elif label == "waiting for nathole":
                         item.status, item.phase = "uploading", "Waiting for nathole"
                     else:
@@ -360,14 +375,144 @@ class UploadManager:
                 raise UploadError(409, "This upload has not finished yet.")
             item.status, item.phase = "waiting", "Waiting for local file"
             item.error = None
-            item.received = item.sent = 0
+            item.received = 0
+            item.sent = item.stored
             item.started = item.finished = None
             item.cancelled = threading.Event()
             item.transfer_id = None
             item.abort_started = False
             item.directory = None
+            item.rate = RateTracker()
             self._condition.notify_all()
             return self.state()
+
+    def rescan(self, folder: Any) -> Dict[str, Any]:
+        """Rebuild interrupted nathole uploads from the state files in one NAS folder."""
+        if (not isinstance(folder, str) or not folder or "\x00" in folder
+                or len(folder.encode("utf-8", "surrogatepass")) > 8192):
+            raise UploadError(400, "Invalid NAS folder path.")
+        if "nathole" not in self.transports or self.direct_transfers is None:
+            raise UploadError(409, "This connection cannot resume nathole uploads.")
+        folder = posixpath.normpath(folder)
+        with self._condition:
+            if self._closed:
+                raise UploadError(503, "The local browser service is closing.")
+        api = self.api_factory()
+        info = api.path_info(folder)
+        if not info.get("exists") or info.get("type") != "directory":
+            raise UploadError(400, "The folder to scan must be an existing NAS folder.")
+        records, parts, truncated = self._scan_state_files(api, folder)
+        restored, skipped, unreadable, problem = [], 0, 0, None
+        for key in sorted(records)[:SCAN_MAX_FILES]:
+            try:
+                content = self._read_state_file(api, records[key])
+            except (Nass3cpError, OSError) as exc:
+                unreadable += 1
+                problem = problem or str(exc)
+                continue
+            entry = self._restored_entry(folder, key, content, parts.get(key))
+            if entry is None:
+                skipped += 1
+                continue
+            restored.append(entry)
+        added = listed = 0
+        with self._condition:
+            if self._closed:
+                raise UploadError(503, "The local browser service is closing.")
+            for name, size, mtime_ms, offset in restored:
+                path = posixpath.join(folder, name)
+                existing = next((item for item in self._items.values() if item.path == path), None)
+                # An active entry, or one an earlier scan already rebuilt, stays as it is.
+                if existing is not None and (existing.status not in TERMINAL
+                                             or existing.status == "interrupted"):
+                    listed += 1
+                    continue
+                if existing is not None:
+                    del self._items[existing.id]
+                if len(self._items) >= MAX_FILES:
+                    raise UploadError(409, "The upload queue is full. Finish or cancel pending files.")
+                item = _Item(folder, name, size, mtime_ms, "nathole")
+                item.status, item.phase = "interrupted", "Interrupted on NAS"
+                item.error = "Interrupted upload found on the NAS. Choose the same local file again to resume."
+                item.stored = item.sent = offset
+                item.finished = time.monotonic()
+                self._items[item.id] = item
+                added += 1
+            value = self.state()
+        value["scan"] = {"found": len(records), "added": added, "listed": listed, "skipped": skipped,
+                         "unreadable": unreadable, "truncated": truncated or len(records) > SCAN_MAX_FILES,
+                         "problem": problem}
+        return value
+
+    @staticmethod
+    def _scan_state_files(api: Any, folder: str) -> Tuple[Dict[str, str], Dict[str, int], bool]:
+        """Collect state files and stored partial sizes across every page of one folder."""
+        records: Dict[str, str] = {}
+        parts: Dict[str, int] = {}
+        cursor = 0
+        for _ in range(SCAN_MAX_PAGES):
+            page = list_remote_page(api, folder, cursor, SCAN_PAGE_SIZE)
+            for entry in page["entries"]:
+                if entry["type"] != "file":
+                    continue
+                name = entry["name"]
+                match = STATE_NAME.fullmatch(name)
+                if match is not None:
+                    if entry["size"] <= SCAN_MAX_STATE_BYTES:
+                        records[match.group(1)] = posixpath.join(folder, name)
+                elif name.startswith(".nass3cp-direct-") and name.endswith(".part"):
+                    key = name[len(".nass3cp-direct-"):-len(".part")]
+                    if re.fullmatch(r"[0-9a-f]{32}", key):
+                        parts[key] = entry["size"]
+            next_cursor = page.get("next_cursor")
+            if next_cursor is None:
+                return records, parts, False
+            cursor = next_cursor
+        return records, parts, True
+
+    def _read_state_file(self, api: Any, path: str) -> bytes:
+        """Read one small NAS state file through an existing transfer channel."""
+        with tempfile.TemporaryDirectory(prefix="nass3cp-browser-scan-") as directory:
+            direct = Path(directory) / "state-direct.json"
+            try:
+                self.direct_transfers.download(path, str(direct), lambda *args: None, threading.Event())
+                return direct.read_bytes()
+            except Nass3cpError:
+                pass  # A busy or unavailable tunnel falls back to the S3 pipeline.
+            target = Path(directory) / "state-pipeline.json"
+            download(api, path, str(target), False, self.jobs, self.transfer_timeout, True, self.inflight)
+            return target.read_bytes()
+
+    @staticmethod
+    def _restored_entry(folder: str, key: str, content: bytes,
+                         part_size: Any) -> Optional[Tuple[str, int, int, int]]:
+        """Validate one stored state record and return the metadata of its queue entry."""
+        if part_size is None or len(content) > SCAN_MAX_STATE_BYTES:
+            return None
+        try:
+            record = json.loads(content.decode("utf-8"))
+        except (ValueError, UnicodeError):
+            return None
+        if not isinstance(record, dict):
+            return None
+        path, size = record.get("path"), record.get("size")
+        mtime_ns, digest = record.get("mtime_ns"), record.get("sha256")
+        if not isinstance(path, str) or not path or "\x00" in path:
+            return None
+        name = posixpath.basename(path)
+        if (not name or name in (".", "..") or posixpath.join(folder, name) != path
+                or re.search(r"[/\\\x00-\x1f\x7f\ud800-\udfff]", name)
+                or len(name.encode("utf-8")) > 255):
+            return None
+        if isinstance(size, bool) or not isinstance(size, int) or not 0 <= size <= 2**53 - 1:
+            return None
+        if isinstance(mtime_ns, bool) or not isinstance(mtime_ns, int) or not 0 <= mtime_ns <= 2**63 - 1:
+            return None
+        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            return None
+        if mtime_ns % 1_000_000 or resume_key(path, size, mtime_ns, digest) != key or part_size > size:
+            return None
+        return name, size, mtime_ns // 1_000_000, part_size
 
     def stop(self) -> None:
         with self._condition:

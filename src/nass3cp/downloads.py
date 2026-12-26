@@ -11,7 +11,7 @@ from collections import OrderedDict, deque
 from pathlib import Path
 from typing import Any, Callable, Dict, Mapping, Optional
 
-from .browserstate import remove_resume_directory, resume_directory, sweep_resume_root
+from .browserstate import RateTracker, remove_resume_directory, resume_directory, sweep_resume_root
 from .client import ApiClient, download
 from .direct import link_snapshot
 from .errors import DownloadCancelled, Nass3cpError, ProtocolError
@@ -61,6 +61,7 @@ class _Item:
         self.streaming = False
         self.transfer_id: Optional[str] = None
         self.abort_started = False
+        self.rate = RateTracker()
 
 
 class _TrackedApi:
@@ -106,12 +107,17 @@ class DownloadManager:
 
     def _snapshot(self, item: _Item) -> Dict[str, Any]:
         elapsed = time.monotonic() - item.started if item.started is not None else 0
+        if item.transport == "nathole":
+            # nathole rows show the current rate, not a lifetime average.
+            speed = item.rate.speed(time.monotonic(), item.received)
+        else:
+            speed = int(item.received / elapsed) if elapsed > 0 else 0
         value = {
             "id": item.id, "path": item.path, "name": item.name, "status": item.status,
             "phase": item.phase, "size": item.total, "received": item.received,
             "sent": item.sent, "error": item.error,
             "transport": item.transport,
-            "bytes_per_second": int(item.received / elapsed) if elapsed > 0 else 0,
+            "bytes_per_second": speed,
         }
         if item.transport == "nathole":
             link = link_snapshot(self.direct_transfers)
@@ -205,6 +211,7 @@ class DownloadManager:
                     elif label in ("download from S3", "copy from NAS via S3", "download via nathole"):
                         item.status, item.phase = "downloading", "Downloading"
                         item.received = max(0, min(completed, total))
+                        item.rate.add(time.monotonic(), item.received)
                     elif label == "waiting for nathole":
                         item.status, item.phase = "preparing", "Waiting for nathole"
                     else:
@@ -298,6 +305,7 @@ class DownloadManager:
             item.transfer_id = None
             item.abort_started = False
             item.cancelled = threading.Event()
+            item.rate = RateTracker()
             self._queue.append(item)
             if not self._threads:
                 for _ in range(self.concurrency):
