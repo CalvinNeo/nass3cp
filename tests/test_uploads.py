@@ -282,7 +282,7 @@ class UploadTests(unittest.TestCase):
         link = {"state": "ready", "coordinator": "127.0.0.1:40000", "endpoint": "127.0.0.1:5000"}
 
         class FakeDirect:
-            def upload(self, source, path, mtime_ns, progress, cancel):
+            def upload(self, source, path, mtime_ns, progress, cancel, on_resume_key=None):
                 size = Path(source).stat().st_size
                 progress("waiting for nathole", 0, 0)
                 progress("upload via nathole", size, size)
@@ -317,7 +317,7 @@ class UploadTests(unittest.TestCase):
         finished = []
 
         class BlockingDirect:
-            def upload(self, source, path, mtime_ns, progress, cancel):
+            def upload(self, source, path, mtime_ns, progress, cancel, on_resume_key=None):
                 size = Path(source).stat().st_size
                 progress("waiting for nathole", 0, 0)
                 entered.set()
@@ -443,7 +443,7 @@ class ScanDirect:
             raise self.failure
         Path(destination).write_bytes(self.records[path])
 
-    def upload(self, source, path, mtime_ns, progress, cancel):
+    def upload(self, source, path, mtime_ns, progress, cancel, on_resume_key=None):
         size = Path(source).stat().st_size
         progress("waiting for nathole", 0, 0)
         progress("upload via nathole", size, size)
@@ -451,9 +451,6 @@ class ScanDirect:
 
     def link_status(self):
         return {"state": "ready"}
-
-    def has_resume_state(self, path):
-        return False
 
     def discard(self, path, key=None):
         self.discards.append((path, key))
@@ -527,8 +524,29 @@ class RescanTests(unittest.TestCase):
         state = manager.resume(identifier)
         self.assertEqual((state["items"][0]["status"], state["items"][0]["sent"]), ("waiting", 4))
         manager.receive(identifier, io.BytesIO(b"nathole!"), self.SIZE)
-        self.wait_for(manager, identifier, "complete")
+        self.assertFalse(self.wait_for(manager, identifier, "complete")["stored"])
         self.assertEqual(self.direct.uploads, [(self.path, self.MTIME_NS)])
+
+    def test_discard_only_uses_the_key_for_that_queue_item(self):
+        manager = self.manager()
+        older = manager.rescan(self.FOLDER)["items"][0]["id"]
+        newer = manager.enqueue({"path": self.FOLDER, "transport": "nathole", "files": [
+            {"name": self.NAME, "size": self.SIZE, "mtime_ms": 10}]})["enqueued_ids"][0]
+        with self.assertRaises(UploadError) as caught:
+            manager.discard(older)
+        self.assertEqual(caught.exception.status, 409)
+        self.assertFalse(self.direct.discards)
+
+        def interrupt(source, path, mtime_ns, progress, cancel, on_resume_key):
+            on_resume_key("b" * 32)
+            raise Nass3cpError("interrupted")
+
+        self.direct.upload = interrupt
+        manager.receive(newer, io.BytesIO(b"updated!"), self.SIZE)
+        self.assertTrue(self.wait_for(manager, newer, "failed")["stored"])
+        manager.discard(older)
+        manager.discard(newer)
+        self.assertEqual(self.direct.discards, [(self.path, self.key), (self.path, "b" * 32)])
 
     def test_discard_deletes_the_stored_state_and_removes_the_entry(self):
         manager = self.manager()

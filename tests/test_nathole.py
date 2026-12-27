@@ -266,6 +266,32 @@ class DirectFileTests(unittest.TestCase):
             self.assertEqual((self.config.allowed_roots[0] / name).read_bytes(), payload)
             self.assertFalse(list(self.config.allowed_roots[0].glob(".nass3cp-direct-*.part")))
 
+    def test_upload_releases_the_slot_before_reporting_success(self):
+        send_json = RequestHandler._send_json
+        responses = []
+
+        def observe(handler, status, value):
+            responses.append((status, handler.app.direct_lock.locked()))
+            send_json(handler, status, value)
+
+        with patch.object(RequestHandler, "_send_json", observe):
+            self.assertEqual(self.request("PUT", "saved.bin", b"file")[0], 201)
+        self.assertEqual(responses, [(201, False)])
+
+    def test_cleanup_error_after_publication_does_not_leak_the_slot(self):
+        target = self.config.allowed_roots[0] / "saved.bin"
+        unlink = Path.unlink
+
+        def fail_cleanup(path, *args, **kwargs):
+            if path.parent == target.parent and path.suffix == ".part" and target.exists():
+                raise PermissionError("simulated cleanup failure")
+            return unlink(path, *args, **kwargs)
+
+        with self.assertLogs("nass3cp.direct", level="WARNING"), patch.object(Path, "unlink", fail_cleanup):
+            self.assertEqual(self.request("PUT", target.name, b"file")[0], 201)
+        self.assertFalse(self.app.direct_lock.locked())
+        self.assertEqual(self.request("GET", target.name)[::2], (200, b"file"))
+
     def test_checksum_failure_boundaries_auth_and_disabled_routes(self):
         self.assertEqual(self.request("PUT", "bad.txt", b"bad", "0" * 64)[0], 400)
         self.assertFalse((self.config.allowed_roots[0] / "bad.txt").exists())
@@ -343,6 +369,7 @@ class DirectFileTests(unittest.TestCase):
         self.assertEqual((self.config.allowed_roots[0] / name).read_bytes(), payload)
         uploads = [done for label, done in seen if label == "upload via nathole"]
         self.assertTrue(uploads and uploads[0] > half)
+        self.assertFalse(self.direct.has_resume_state(name))
         self.assertEqual(self.resume_request("GET", name, key)[1], {"offset": 0})
         self.assertFalse(list(self.config.allowed_roots[0].glob(".nass3cp-direct-*")))
 
@@ -367,6 +394,32 @@ class DirectFileTests(unittest.TestCase):
         self.assertEqual(self.resume_request("DELETE", "discard.bin", key)[0], 200)
         self.assertEqual(self.resume_request("GET", "discard.bin", key)[1], {"offset": 0})
         self.assertFalse(list(self.config.allowed_roots[0].glob(".nass3cp-direct-*")))
+
+    def test_discard_cannot_remove_a_busy_or_different_destinations_partial(self):
+        name, key = "first.bin", "e" * 32
+        digest = hashlib.sha256(b"data").hexdigest()
+        self.assertEqual(self.resume_put(name, key, 0, 4, b"da", digest), 400)
+        with self.app.direct_lock:
+            status, value = self.resume_request("DELETE", name, key)
+        self.assertEqual((status, value["error"]["code"]), (409, "direct_busy"))
+        status, value = self.resume_request("DELETE", "other.bin", key)
+        self.assertEqual((status, value["error"]["code"]), (409, "resume_mismatch"))
+        self.assertEqual(self.resume_put("other.bin", key, 0, 4, b"data", digest), 409)
+        self.assertEqual(self.resume_request("GET", name, key)[1]["offset"], 2)
+        self.assertEqual(self.resume_put(name, key, 2, 2, b"ta", digest), 201)
+        self.assertEqual((self.config.allowed_roots[0] / name).read_bytes(), b"data")
+
+    def test_failed_discard_can_be_retried_with_the_same_key(self):
+        name, key = "retry.bin", "f" * 32
+        digest = hashlib.sha256(b"data").hexdigest()
+        self.assertEqual(self.resume_put(name, key, 0, 4, b"da", digest), 400)
+        self.direct._resume_keys[name] = key
+        with patch.object(self.direct.tunnel, "endpoint", side_effect=TimeoutError("offline")):
+            self.assertFalse(self.direct.discard(name))
+        self.assertTrue(self.direct.has_resume_state(name))
+        self.assertTrue(self.direct.discard(name))
+        self.assertFalse(self.direct.has_resume_state(name))
+        self.assertEqual(self.resume_request("GET", name, key)[1], {"offset": 0})
 
     def test_client_uploads_the_whole_file_when_the_nas_cannot_resume(self):
         payload = b"z" * 2048

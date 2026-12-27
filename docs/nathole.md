@@ -62,8 +62,8 @@ nathole uses nass3cp's whole-file `GET /v1/files?path=...` and
 `PUT /v1/files?path=...` APIs through the tunnel. A single shared slot serializes
 nathole uploads and downloads in a browser session; the NAS also admits only one
 direct file transfer at a time. S3 concurrency settings do not change this limit.
-No S3 object, chunk scheduling, pipeline mode, parallel mode, or file resumption
-is used for direct transfers. Existing S3 transfers retain their current behavior.
+Direct transfers do not use S3 objects, chunk scheduling, pipeline or parallel
+mode. Existing S3 transfers retain their current behavior.
 
 Files use bounded buffers, progress reporting and SHA-256 verification. Uploads
 are staged in the destination directory and published atomically without
@@ -71,11 +71,20 @@ overwriting existing files. This publication uses a hard link and therefore need
 a NAS filesystem supporting hard links. Downloads stay in the existing local
 temporary cache until verified before the browser can save them. Passwords,
 root restrictions, ordinary-file checks and maximum file sizes still apply.
-Interrupted files fail and can be retried from the beginning. Tunnel reconnection
-does not resume an interrupted TCP stream or replay an upload. As with any upload,
-cancellation after the NAS has committed a file cannot undo that completed file.
-Normal failures remove partial files; force-killing a NAS process can leave
-`.nass3cp-direct-*.part` files in its upload destination.
+
+Tunnel reconnection does not restore an interrupted TCP stream or replay an
+upload. Retry downloads from the beginning. For a resumable upload, the NAS
+keeps a `.nass3cp-direct-*.part` file and matching `.json` record in the
+destination directory. Use **Refresh folder** to recover interrupted entries
+after a restart. Select the same local file to resume: the client checks the
+path, size, modification time and SHA-256 digest before using the stored offset.
+Older NAS versions without `GET /v1/files/resume` receive the whole file.
+
+**Cancel** on an interrupted entry sends `DELETE /v1/files/resume` with that
+entry's path and key. The NAS rejects a mismatched record or a busy direct slot
+with HTTP 409. If deletion fails, the entry stays in the queue for retry.
+Cancellation cannot undo a completed upload. Resumable uploads also trigger
+cleanup of partials untouched for 24 hours in the same directory.
 
 ## First device registration
 
@@ -150,5 +159,6 @@ a child or connecting to a coordinator. Run the normal nass3cp test suite for
 disabled behavior, direct file integrity, cancellation, queue selection and local
 end-to-end registration plus actual tunnel transfers. The independent submodule
 has its own service and transport tests. Local tests do not establish success
-rates or throughput across real NATs; the existing transport rate cap defaults
-to 512 KiB/s per direction.
+rates or throughput across real NATs. Both integrated peers default to no fixed
+pacing cap (`rate_kib=0`); congestion control still applies. The standalone
+tunnel defaults to 512 KiB/s per direction.

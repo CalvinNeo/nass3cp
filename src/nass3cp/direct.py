@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -19,6 +20,7 @@ from urllib.request import Request
 from .errors import DownloadCancelled, Nass3cpError, UploadCancelled
 
 
+LOG = logging.getLogger("nass3cp.direct")
 BLOCK = 64 * 1024
 
 
@@ -35,12 +37,21 @@ def _remote_path(handler):
     return paths[0]
 
 
-def serve_download(handler):
+@contextmanager
+def _direct_slot(app):
     from .server import ApiError
-    app = handler.app
     if not app.direct_lock.acquire(blocking=False):
         raise ApiError(409, "direct_busy", "another direct file transfer is in progress")
     try:
+        yield
+    finally:
+        app.direct_lock.release()
+
+
+def serve_download(handler):
+    from .server import ApiError
+    app = handler.app
+    with _direct_slot(app):
         path = app.resolve_remote(_remote_path(handler), write=False)
         with path.open("rb") as source:
             before = os.fstat(source.fileno())
@@ -76,8 +87,6 @@ def serve_download(handler):
             except (OSError, TimeoutError):
                 pass  # The downloader rejects truncated or corrupt content.
             handler.close_connection = True
-    finally:
-        app.direct_lock.release()
 
 
 RESUME_KEY = re.compile(r"^[0-9a-f]{32}$")
@@ -122,7 +131,16 @@ def _write_resume_record(record_path, record):
 
 
 def _discard_resume(destination, key):
-    for path in _resume_paths(destination, key):
+    from .server import ApiError
+    part, record_path = _resume_paths(destination, key)
+    record = _read_resume_record(record_path)
+    if record is None:
+        if not part.exists() and not record_path.exists():
+            return
+        raise ApiError(409, "resume_mismatch", "cannot verify the stored partial upload")
+    if record.get("path") != destination.as_posix():
+        raise ApiError(409, "resume_mismatch", "the stored partial upload belongs to a different path")
+    for path in (part, record_path):
         try:
             path.unlink()
         except FileNotFoundError:
@@ -200,19 +218,21 @@ def resume_state(handler):
 
 def discard_resume(handler):
     """Drop a stored partial upload that will not be resumed."""
-    from .server import ApiError
     app = handler.app
     requested, key = _resume_query(handler)
-    try:
-        destination = app.resolve_remote(requested, write=True, overwrite=False)
-    except ApiError:
-        handler._send_json(200, {"status": "discarded"})
-        return
-    _discard_resume(destination, key)
+    with _direct_slot(app):
+        destination = app.resolve_remote(requested, write=True, overwrite=True)
+        _discard_resume(destination, key)
     handler._send_json(200, {"status": "discarded"})
 
 
 def receive_upload(handler):
+    with _direct_slot(handler.app):
+        result = _store_upload(handler)
+    handler._send_json(201, result)
+
+
+def _store_upload(handler):
     from .server import ApiError
     app = handler.app
     lengths = handler.headers.get_all("Content-Length", [])
@@ -238,8 +258,6 @@ def receive_upload(handler):
     if total > app.config.max_file_size:
         raise ApiError(413, "file_too_large", "file exceeds max_file_size")
     requested = _remote_path(handler)
-    if not app.direct_lock.acquire(blocking=False):
-        raise ApiError(409, "direct_busy", "another direct file transfer is in progress")
     temporary = None
     record_path = None
     keep = False
@@ -249,6 +267,8 @@ def receive_upload(handler):
         if raw_key is not None:
             part, record_path = _resume_paths(destination, raw_key)
             _sweep_stale(destination.parent, RESUME_TTL_SECONDS)
+            if shutil.disk_usage(str(destination.parent)).free < length:
+                raise ApiError(507, "no_space", "not enough free space on the NAS")
             if offset:
                 record = _read_resume_record(record_path)
                 if (record is None or record.get("path") != destination.as_posix()
@@ -271,7 +291,7 @@ def receive_upload(handler):
                 handle = part.open("ab")
             else:
                 _discard_resume(destination, raw_key)
-                handle = part.open("wb")
+                handle = part.open("xb")
             temporary = part
         else:
             if shutil.disk_usage(str(destination.parent)).free < length:
@@ -280,14 +300,12 @@ def receive_upload(handler):
                                                 dir=str(destination.parent))
             temporary = Path(name)
             handle = os.fdopen(descriptor, "wb")
-        if raw_key is not None:
-            if shutil.disk_usage(str(destination.parent)).free < length:
-                raise ApiError(507, "no_space", "not enough free space on the NAS")
-            _write_resume_record(record_path, {"path": destination.as_posix(), "size": total,
-                                               "mtime_ns": int(raw_mtime), "sha256": digest_header[0],
-                                               "updated_at": time.time()})
         remaining = length
         with handle as output:
+            if raw_key is not None:
+                _write_resume_record(record_path, {"path": destination.as_posix(), "size": total,
+                                                   "mtime_ns": int(raw_mtime), "sha256": digest_header[0],
+                                                   "updated_at": time.time()})
             while remaining:
                 if app._stop.is_set():
                     raise ApiError(503, "closing", "NAS service is closing")
@@ -310,12 +328,12 @@ def receive_upload(handler):
             os.link(str(temporary), str(destination))
         except FileExistsError as exc:
             raise ApiError(409, "destination_exists", "destination already exists") from exc
-        handler._send_json(201, {"status": "complete", "size": total, "sha256": digest.hexdigest()})
+        return {"status": "complete", "size": total, "sha256": digest.hexdigest()}
     except ApiError as exc:
         keep = raw_key is not None and exc.code in RESUMABLE_ERRORS
         raise
     except (OSError, ValueError):
-        keep = raw_key is not None
+        keep = record_path is not None and record_path.exists()
         raise
     finally:
         if temporary is not None:
@@ -327,18 +345,17 @@ def receive_upload(handler):
                     try:
                         _write_resume_record(record_path, record)
                     except OSError:
-                        pass
+                        LOG.warning("Could not refresh direct upload resume metadata")
             else:
-                try:
-                    temporary.unlink()
-                except FileNotFoundError:
-                    pass
-                if record_path is not None:
+                for path in (temporary, record_path):
+                    if path is None:
+                        continue
                     try:
-                        record_path.unlink()
+                        path.unlink()
                     except FileNotFoundError:
                         pass
-        app.direct_lock.release()
+                    except OSError:
+                        LOG.warning("Could not remove a direct upload temporary file (%s)", path.suffix)
 
 
 def _error_detail(error):
@@ -456,10 +473,19 @@ class DirectTransfers:
         Returns True only when the NAS confirms the removal. A key from a folder
         scan takes precedence over the key this session recorded while uploading.
         """
-        recorded = self._resume_keys.pop(path, None)
-        key = key or recorded
-        if key is None:
+        if not self.lock.acquire(blocking=False):
             return False
+        try:
+            key = key or self._resume_keys.get(path)
+            if key is None or not self._delete_resume(path, key):
+                return False
+            if self._resume_keys.get(path) == key:
+                del self._resume_keys[path]
+            return True
+        finally:
+            self.lock.release()
+
+    def _delete_resume(self, path, key):
         # Opening the tunnel can wait for hole punching; keep a UI action bounded.
         cancel = threading.Event()
         timer = threading.Timer(10.0, cancel.set)
@@ -476,10 +502,13 @@ class DirectTransfers:
             with api.opener.open(request, timeout=30) as response:
                 value = json.loads(response.read(65537).decode("utf-8"))
             return isinstance(value, dict) and value.get("status") == "discarded"
+        except HTTPError as exc:
+            exc.close()
+            return False
         except Exception:
             return False
 
-    def upload(self, source, path, mtime_ns, progress, cancel):
+    def upload(self, source, path, mtime_ns, progress, cancel, on_resume_key=None):
         with self._connection(cancel, UploadCancelled, progress) as api:
             source = Path(source)
             size = source.stat().st_size
@@ -494,8 +523,12 @@ class DirectTransfers:
                     digest.update(data)
                 expected = digest.hexdigest()
                 key = resume_key(path, size, mtime_ns, expected)
-                self._resume_keys[path] = key
                 record = self._probe_resume(api, path, key)
+                if record is not None:
+                    if on_resume_key is not None:
+                        on_resume_key(key)
+                    else:
+                        self._resume_keys[path] = key
                 offset = 0
                 if record is not None and (record.get("size") == size and record.get("mtime_ns") == mtime_ns
                                            and record.get("sha256") == expected):
@@ -546,6 +579,8 @@ class DirectTransfers:
                 if (value.get("status") != "complete" or value.get("size") != size
                         or value.get("sha256") != expected):
                     raise Nass3cpError("NAS did not confirm the complete upload")
+                if self._resume_keys.get(path) == key:
+                    del self._resume_keys[path]
                 progress("upload verified", size, size)
 
     def close(self):

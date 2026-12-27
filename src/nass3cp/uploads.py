@@ -52,6 +52,7 @@ class _Item:
         self.directory: Any = None
         self.stored = 0
         self.state_key: Optional[str] = None
+        self.discarding = False
         self.rate = RateTracker()
 
 
@@ -107,7 +108,7 @@ class UploadManager:
                     "bytes_per_second": speed,
                 }
                 if item.transport == "nathole":
-                    value["stored"] = self._has_stored_state(item)
+                    value["stored"] = item.state_key is not None
                     link = link_snapshot(self.direct_transfers)
                     if link is not None:
                         value["link"] = link
@@ -172,13 +173,6 @@ class UploadManager:
             value["enqueued_ids"] = [item.id for item in selected]
             return value
 
-    def _has_stored_state(self, item: _Item) -> bool:
-        """Report whether the NAS still holds a resumable partial for one entry."""
-        if item.state_key is not None:
-            return True
-        probe = getattr(self.direct_transfers, "has_resume_state", None)
-        return bool(probe(item.path)) if callable(probe) else False
-
     def _item(self, identifier: str) -> _Item:
         item = self._items.get(identifier)
         if item is None:
@@ -194,6 +188,8 @@ class UploadManager:
         with self._condition:
             item.status, item.phase, item.error = status, phase, error
             item.finished = time.monotonic()
+            if status == "complete":
+                item.state_key = None
             if self._active.get(item.transport) is item:
                 self._active[item.transport] = None
             self._condition.notify_all()
@@ -304,8 +300,15 @@ class UploadManager:
 
             source = str(Path(item.directory.name) / "payload.nass3cp-part")
             if item.transport == "nathole":
+                def remember_key(key: str) -> None:
+                    with self._condition:
+                        for previous in self._items.values():
+                            if previous.path == item.path and previous.state_key == key:
+                                previous.state_key = None
+                        item.state_key = key
+
                 self.direct_transfers.upload(source, item.path, item.mtime_ms * 1_000_000,
-                                             progress, item.cancelled)
+                                             progress, item.cancelled, on_resume_key=remember_key)
             else:
                 self._upload_resumable(api, item, source, progress)
             item.sent = item.size
@@ -380,7 +383,7 @@ class UploadManager:
                 raise UploadError(503, "The local browser service is closing.")
             if item.status == "complete":
                 raise UploadError(409, "A completed upload cannot be resumed.")
-            if item.status not in TERMINAL:
+            if item.status not in TERMINAL or item.discarding:
                 raise UploadError(409, "This upload has not finished yet.")
             item.status, item.phase = "waiting", "Waiting for local file"
             item.error = None
@@ -401,18 +404,24 @@ class UploadManager:
             item = self._item(identifier)
             if item.status == "complete":
                 raise UploadError(409, "A completed upload cannot be discarded.")
-            if item.status not in TERMINAL:
+            if item.status not in TERMINAL or item.discarding:
                 raise UploadError(409, "This upload has not finished yet.")
-            if item.transport != "nathole" or self.direct_transfers is None:
+            if item.transport != "nathole" or self.direct_transfers is None or item.state_key is None:
                 raise UploadError(409, "This upload has no stored NAS state.")
+            if any(other.path == item.path and other.status not in TERMINAL for other in self._items.values()):
+                raise UploadError(409, "An upload to this path is still pending.")
             path, key = item.path, item.state_key
-        if not self.direct_transfers.discard(path, key):
-            raise UploadError(502, "The stored upload could not be deleted on the NAS. Try again.")
-        with self._condition:
-            # Nothing is left to resume, so the entry leaves the queue.
-            self._items.pop(item.id, None)
-            self._condition.notify_all()
-            return self.state()
+            item.discarding = True
+        try:
+            if not self.direct_transfers.discard(path, key):
+                raise UploadError(502, "The stored upload could not be deleted on the NAS. Try again.")
+            with self._condition:
+                self._items.pop(item.id, None)
+                self._condition.notify_all()
+                return self.state()
+        finally:
+            with self._condition:
+                item.discarding = False
 
     def rescan(self, folder: Any) -> Dict[str, Any]:
         """Rebuild interrupted nathole uploads from the state files in one NAS folder."""
