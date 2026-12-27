@@ -532,11 +532,9 @@ class BrowserHandler(BaseHTTPRequestHandler):
             self._json(200, {"nathole": tunnel_settings.load(),
                              "describe": tunnel_settings.describe()})
             return
-        if parsed.path == "/api/uploads":
-            self._json(200, self.browser.uploads.state())
-            return
-        if parsed.path == "/api/downloads":
-            self._json(200, self.browser.downloads.state())
+        if parsed.path in ("/api/uploads", "/api/downloads"):
+            queue = self.browser.uploads if parsed.path == "/api/uploads" else self.browser.downloads
+            self._json(200, queue.state(shared_link=query.get("link") == ["shared"]))
             return
         match = re.fullmatch(r"/api/downloads/([0-9a-f]{32})/file", parsed.path)
         if match:

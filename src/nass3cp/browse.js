@@ -9,6 +9,46 @@ const formatHmacFailures = transport => {
   return failures + " / " + checks + " (" + percent + ")";
 };
 
+const addFileTimings = (add, timings) => {
+  if (!timings || typeof timings !== "object") return;
+  const group = (title, fields) => {
+    const parts = fields.filter(([key]) => Number.isSafeInteger(timings[key]) && timings[key] >= 0)
+      .map(([key, label]) => label + " " + timings[key] + " ms");
+    if (parts.length) add(title, parts.join(" · "));
+  };
+  group("File setup", [["queue_ms", "queue"], ["path_check_ms", "path checks"], ["stage_ms", "browser staging"],
+    ["slot_ms", "direct slot wait"], ["endpoint_ms", "tunnel endpoint setup"]]);
+  group("Upload preparation", [["client_hash_ms", "client read + SHA-256"], ["probe_ms", "resume probe"]]);
+  group("Upload PUT", [["put_ms", "total"]]);
+  group("NAS work within PUT", [["nas_prepare_ms", "setup"], ["nas_rehash_ms", "incl. partial rehash"],
+    ["nas_write_hash_ms", "write + SHA-256"], ["nas_sync_ms", "flush + fsync"]]);
+  group("Download headers", [["headers_ms", "wait"], ["nas_hash_ms", "incl. NAS read + SHA-256"]]);
+  group("Download body", [["body_ms", "total"], ["cache_write_hash_ms", "incl. cache write + SHA-256"]]);
+  group("Browser delivery", [["browser_wait_ms", "wait for save request"], ["browser_send_ms", "cache to browser"]]);
+};
+
+const addTunnelDiagnostics = (add, side, transport) => {
+  if (Number.isFinite(transport.worker_cpu_percent)) {
+    add(side + " tunnel CPU", transport.worker_cpu_percent.toFixed(1) + "% of one core");
+  }
+  if (Number.isFinite(transport.tx_pps) && Number.isFinite(transport.rx_pps)) {
+    add(side + " UDP packets/s", transport.tx_pps + " sent · " + transport.rx_pps + " checked");
+  }
+  if (transport.send_samples > 0) {
+    const states = [["cwnd", "congestion window"], ["window", "negotiated window"], ["rate", "pacing"],
+      ["paused", "peer paused"], ["empty", "queue empty"], ["ready", "ready to send"]];
+    const parts = states.map(([key, label]) => [transport["send_" + key + "_pct"], label])
+      .filter(([value]) => Number.isFinite(value) && value > 0)
+      .sort(([left], [right]) => right - left)
+      .map(([value, label]) => label + " " + value.toFixed(1) + "%");
+    add(side + " send samples (" + transport.send_samples + ")", parts.join(" · "));
+    if (Number.isFinite(transport.stream_credit_pct)) {
+      add(side + " zero stream credit", transport.stream_credit_pct.toFixed(1) + "% of samples");
+    }
+  }
+  if (transport.peer_paused === 1) add(side + " peer paused", "yes");
+};
+
 (() => {
   const popovers = [...document.querySelectorAll(".tool-popover")];
   const dialog = document.getElementById("transfers-dialog");

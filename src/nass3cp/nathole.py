@@ -4,6 +4,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -325,7 +326,10 @@ class ServiceProcess:
                            "rate", "keepalive", "idle_timeout", "credit_limit", "block",
                            "max_streams", "stats_interval", "peer_chunk", "peer_window",
                            "rx_chunk", "rx_window", "credit", "peer_credit", "rx_credit",
-                           "worker_pid", "hmac_checks", "hmac_failures")
+                           "worker_pid", "hmac_checks", "hmac_failures", "worker_cpu_percent",
+                           "tx_pps", "rx_pps", "send_samples", "send_empty_pct", "send_paused_pct",
+                           "send_window_pct", "send_cwnd_pct", "send_rate_pct", "send_ready_pct",
+                           "stream_credit_pct", "peer_paused")
 
     def _observe_transport(self, fields: str) -> None:
         """Record one periodic transport sample and derive rates from the previous one."""
@@ -336,12 +340,22 @@ class ServiceProcess:
             if not separator or name not in known:
                 continue
             if raw == "None":
-                values[name] = None  # No round trip has been measured yet.
+                if name == "srtt_ms":
+                    values[name] = None
                 continue
             try:
-                values[name] = int(raw) if raw.lstrip("-").isdigit() else float(raw)
+                value = int(raw) if raw.lstrip("-").isdigit() else float(raw)
             except ValueError:
                 continue
+            if value < 0 or (isinstance(value, float) and not math.isfinite(value)):
+                continue
+            if name.endswith("_pct") and value > 100:
+                continue
+            if name in ("send_samples", "tx_pps", "rx_pps") and not isinstance(value, int):
+                continue
+            if name == "peer_paused" and value not in (0, 1):
+                continue
+            values[name] = value
         if not all(name in values for name in self._TRANSPORT_FIELDS):
             return
         checks, failures = values.get("hmac_checks"), values.get("hmac_failures")

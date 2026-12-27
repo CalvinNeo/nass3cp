@@ -150,11 +150,12 @@
   function linkText(value) {
     return typeof value === "string" ? value : (typeof value === "number" ? String(value) : "");
   }
-  function linkFields(link) {
+  function linkFields(link, timings) {
     const states = {idle: "Not started", starting: "Starting", waiting: "Waiting for the peer (hole punching)",
       ready: "Ready", stopped: "Stopped"};
     const fields = [["State", states[link.state] || linkText(link.state) || "Unknown"]];
     const add = (label, value) => { if (value) fields.push([label, value]); };
+    addFileTimings(add, timings);
     add("Coordinator", linkText(link.coordinator));
     add("Room", linkText(link.room));
     add("NAS identity", linkText(link.nas_id));
@@ -219,6 +220,7 @@
       if (typeof transport.retransmissions === "number") add("Retransmissions", String(transport.retransmissions));
       add("Recent loss", percent(transport.loss));
       add("Client HMAC failures", formatHmacFailures(transport));
+      addTunnelDiagnostics(add, "Client", transport);
       if (typeof transport.sent_bps === "number" || typeof transport.received_bps === "number") {
         add("Throughput", rate(transport.sent_bps) + " sent · " + rate(transport.received_bps) + " received");
       }
@@ -233,7 +235,7 @@
       if (Array.isArray(host.load)) add("NAS load", host.load.join(" / "));
       if (typeof host.mem_percent === "number") add("NAS memory", host.mem_percent.toFixed(1) + "%");
       const workers = host.worker_cpu_percent;
-      if (workers && typeof workers === "object") {
+      if (workers && typeof workers === "object" && !Number.isFinite(nas.transport?.worker_cpu_percent)) {
         const values = Object.keys(workers).map(key => workers[key]).filter(value => typeof value === "number");
         if (values.length) add("NAS tunnel CPU", values.map(value => value.toFixed(1) + "%").join(", "));
       }
@@ -245,6 +247,10 @@
         if (typeof remote.retransmissions === "number") add("NAS retransmissions", String(remote.retransmissions));
         add("NAS recent loss", percent(remote.loss));
         add("NAS HMAC failures", formatHmacFailures(remote));
+        addTunnelDiagnostics(add, "NAS", remote);
+        if (typeof remote.tx_queue === "number" && typeof remote.rx_queue === "number") {
+          add("NAS queues", remote.tx_queue + " out · " + remote.rx_queue + " in");
+        }
         if (typeof remote.chunk === "number" || typeof remote.window === "number") {
           const parts = [];
           if (typeof remote.chunk === "number") parts.push(remote.chunk + " B packets");
@@ -254,7 +260,8 @@
           if (typeof remote.rate === "number") {
             parts.push("pacing " + (remote.rate > 0 ? bytes(remote.rate) + "/s" : "none"));
           }
-          if (typeof remote.credit_limit === "number") parts.push("credit " + bytes(remote.credit_limit));
+          if (typeof remote.credit === "number") parts.push("credit " + bytes(remote.credit));
+          else if (typeof remote.credit_limit === "number") parts.push("credit " + bytes(remote.credit_limit));
           add("NAS transport config", parts.join(" · "));
         }
         if (typeof remote.sent_bps === "number" || typeof remote.received_bps === "number") {
@@ -321,7 +328,7 @@
     if (view.row.nextSibling !== view.linkRow) view.row.after(view.linkRow);
     view.linkRow.hidden = false;
     // Rebuild only when a value changed, so a text selection survives polling.
-    const fields = linkFields(link);
+    const fields = linkFields(link, item.timings);
     const signature = JSON.stringify(fields);
     if (view.linkSignature === signature) return;
     view.linkSignature = signature;
@@ -380,6 +387,7 @@
       view.discard.hidden = !(item.transport === "nathole" && item.stored === true &&
         terminal.has(item.status) && item.status !== "complete");
       if (item.status === "complete") localFiles.delete(item.id);
+      if (item.transport === "nathole" && data.link) item.link = data.link;
       view.item = item;
       updateLink(view, item);
     }
@@ -437,7 +445,7 @@
   }
   async function poll(version) {
     try {
-      const data = await request("/api/uploads");
+      const data = await request("/api/uploads?link=shared");
       if (version !== generation) return;
       if (pollError && error.textContent === pollError) showError("");
       pollError = "";

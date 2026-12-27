@@ -272,10 +272,36 @@ class DownloadTests(unittest.TestCase):
         manager.enqueue({"paths": ["/share/报告.txt"]})
         s3_item = self.item_with_status(manager, 1, "ready")
         self.assertNotIn("link", s3_item)
+        self.assertNotIn("timings", s3_item)
         self.save(manager, s3_item)
         broken = self.manager(direct_transfers=BrokenDirect(), transports=("s3", "nathole"))
         broken.enqueue({"paths": ["/share/empty.txt"], "transport": "nathole"})
         self.assertNotIn("link", self.item_with_status(broken, 0, "ready"))
+
+    def test_nathole_file_timings_reset_on_resume_and_measure_only_successful_delivery(self):
+        class TimedDirect:
+            def download(self, path, destination, progress, cancel):
+                Path(destination).write_bytes(b"data")
+                return {"body_ms": 37, "cache_write_hash_ms": 0}
+
+        manager = self.manager(direct_transfers=TimedDirect(), transports=("nathole",))
+        manager.enqueue({"paths": ["/share/second.bin"]})
+        first = self.item_with_status(manager, 0, "ready")
+        self.assertEqual(first["timings"]["body_ms"], 37)
+        self.assertEqual(first["timings"]["cache_write_hash_ms"], 0)
+        manager.cancel(first["id"])
+        self.item_with_status(manager, 0, "cancelled")
+        self.assertNotIn("timings", manager.resume(first["id"])["items"][0])
+        retry = self.item_with_status(manager, 0, "ready")
+        item, handle = manager.open_file(retry["id"])
+        handle.close()
+        manager.finish_sending(item, False)
+        self.assertNotIn("browser_send_ms", manager.state()["items"][0]["timings"])
+        self.assertEqual(self.save(manager, retry), b"data")
+        timings = manager.state()["items"][0]["timings"]
+        self.assertGreaterEqual(timings["browser_wait_ms"], 0)
+        self.assertGreaterEqual(timings["browser_send_ms"], 0)
+        self.assertNotIn("browser_wait_ms", retry["timings"])
 
     def test_callback_can_cancel_before_first_chunk_without_leaking_temp_handle(self):
         api = BrowserDownloadApi(self.contents)

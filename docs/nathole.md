@@ -100,6 +100,54 @@ count. A duplicate that passes authentication counts as a check, not a failure.
 The failure rate is not a loss estimate. A zero rate is not a reason to disable
 authentication: TLS protects the byte stream, not the UDP control packets.
 
+## Performance in Details
+
+Use **Copy** during steady transfer and again after completion. The tunnel rows
+describe the **latest interval on a shared connection**, not the selected file.
+Look at the client as the sender for uploads and the NAS for downloads. Each
+worker reports roughly every two seconds; the NAS snapshot is fetched separately
+so the two intervals need not coincide. Missing measurements from older versions
+are omitted. A short transfer may finish between samples.
+
+The local browser polls `GET /api/uploads?link=shared` and
+`GET /api/downloads?link=shared` for a single top-level `link` per queue, shared
+only by nathole rows. Without the query parameter the API keeps returning a
+`link` on each nathole item. File `timings` always stay on individual items.
+
+- **Tunnel CPU** measures the worker process, not the whole host. 100% is one
+  logical core. **UDP packets/s** counts outgoing packets and incoming packets
+  checked by HMAC, including control traffic. High packet rates, a persistently
+  full outgoing queue and a saturated core suggest per-packet processing costs.
+- **Send samples** classify the next DATA packet roughly every 50 ms after UDP
+  authentication. The first matching state wins: queue empty, peer paused,
+  negotiated window full, congestion window full, pacing, or ready to send.
+  The shares are observations, not measured stall durations or loss rates.
+  If CPU is low and the queue stays busy, compare the window, smoothed RTT and
+  retransmissions. `window × chunk / RTT` is only an ideal upper bound for a
+  full window, not expected file throughput.
+- **Zero stream credit** counts samples with at least one unfinished sending
+  stream out of credit. It can overlap any state. An already full UDP queue
+  means that more credit alone may not improve throughput. A paused peer
+  indicates receive-side backpressure rather than packet loss.
+
+**File timings** belong to one queue entry and reset on retry. Values are rounded
+wall-clock milliseconds, including zero. Direct HTTP timings become available
+after the verified transfer; they remain on the entry when the tunnel goes idle.
+
+| Row | What the duration includes |
+|---|---|
+| File setup | Queue wait until the browser starts sending an upload or a worker picks up a download, control API path checks, local upload staging, wait for the shared direct slot, then obtaining the tunnel endpoint (including any first connection and client setup). |
+| Upload preparation | Client read and SHA-256 pass over the staged file, then the resume probe. |
+| Upload PUT | Request through verified NAS confirmation, including any automatic full retry after a resume mismatch. |
+| NAS work within PUT | Setup includes the partial-file sweep, resume metadata and any partial rehash. Write + SHA-256 accumulates work on received blocks, excluding network reads. Flush + fsync measures the uploaded file. These durations are inside PUT, not extra time. |
+| Download headers | Request through response headers, including the NAS read and SHA-256 pass. |
+| Download body | Receiving and verifying the file, including local cache writes and hashing. |
+| Browser delivery | Wait from ready to the browser's save request, then serving the verified cache. Waiting can include UI polling or user action. Delivery ends when the local service finishes sending, not when the browser flushes to disk. |
+
+Do not add nested durations or subtract them to infer pure network time: the
+two machines can work concurrently. A long browser wait with a short body
+points to the save path; a large slot wait indicates another direct transfer.
+
 ## First device registration
 
 The first nathole transfer automatically generates a dedicated pairing bundle on

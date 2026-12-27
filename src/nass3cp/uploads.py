@@ -14,7 +14,7 @@ from typing import Any, BinaryIO, Callable, Dict, Mapping, Optional, Tuple
 
 from .browserstate import RateTracker, remove_resume_directory, resume_directory, sweep_resume_root
 from .client import ApiClient, download, list_remote_page, upload
-from .direct import link_snapshot, resume_key
+from .direct import resume_key, with_link_snapshot
 from .errors import Nass3cpError, ProtocolError, UploadCancelled
 
 
@@ -44,6 +44,7 @@ class _Item:
         self.status, self.phase = "waiting", "Waiting for local file"
         self.received = self.sent = 0
         self.error: Optional[str] = None
+        self.created = time.monotonic()
         self.started: Optional[float] = None
         self.finished: Optional[float] = None
         self.cancelled = threading.Event()
@@ -53,6 +54,7 @@ class _Item:
         self.stored = 0
         self.state_key: Optional[str] = None
         self.discarding = False
+        self.timings: Dict[str, int] = {}
         self.rate = RateTracker()
 
 
@@ -90,7 +92,7 @@ class UploadManager:
         self._closed = False
         sweep_resume_root()
 
-    def state(self) -> Dict[str, Any]:
+    def state(self, shared_link: bool = False) -> Dict[str, Any]:
         with self._condition:
             items = []
             for item in self._items.values():
@@ -109,13 +111,13 @@ class UploadManager:
                 }
                 if item.transport == "nathole":
                     value["stored"] = item.state_key is not None
-                    link = link_snapshot(self.direct_transfers)
-                    if link is not None:
-                        value["link"] = link
+                    if item.timings:
+                        value["timings"] = dict(item.timings)
                 items.append(value)
             busy = {transport: item is not None for transport, item in self._active.items()}
-            return {"items": items, "concurrency": 1, "busy": any(busy.values()),
-                    "busy_transports": busy}
+            state = {"items": items, "concurrency": 1, "busy": any(busy.values()),
+                     "busy_transports": busy}
+            return with_link_snapshot(state, self.direct_transfers, shared_link)
 
     def enqueue(self, body: Mapping[str, Any]) -> Dict[str, Any]:
         transport = body.get("transport", self.transports[0])
@@ -208,16 +210,22 @@ class UploadManager:
                                       "Wait for it to finish.")
             self._active[item.transport] = item
             item.status, item.phase = "receiving", "Receiving local file"
+            if item.transport == "nathole":
+                item.timings["queue_ms"] = round((time.monotonic() - item.created) * 1000)
         directory = None
         handed_off = False
         failure = "Local file was not received. Select it again to retry."
         try:
             api = self.api_factory()
+            started = time.monotonic()
             info = api.path_info(item.folder)
             if not info.get("exists") or info.get("type") != "directory":
                 raise UploadError(400, "The upload destination must be an existing NAS folder.")
             if api.path_info(item.path).get("exists"):
                 raise UploadError(409, "A file or folder with this name already exists on the NAS.")
+            if item.transport == "nathole":
+                with self._condition:
+                    item.timings["path_check_ms"] = round((time.monotonic() - started) * 1000)
             self._check_cancelled(item)
             directory = tempfile.TemporaryDirectory(prefix="nass3cp-browser-upload-")
             if shutil.disk_usage(directory.name).free < item.size:
@@ -225,6 +233,7 @@ class UploadManager:
             # A NAS filename is never used as a local staging path.
             target = Path(directory.name) / "payload.nass3cp-part"
             read = getattr(stream, "read1", stream.read)
+            started = time.monotonic()
             with target.open("wb") as handle:
                 remaining = item.size
                 while remaining:
@@ -238,6 +247,8 @@ class UploadManager:
                         item.received = item.size - remaining
             with self._condition:
                 self._check_cancelled(item)
+                if item.transport == "nathole":
+                    item.timings["stage_ms"] = round((time.monotonic() - started) * 1000)
                 item.directory = directory
                 item.status, item.phase = "queued", "Queued for NAS"
                 if item.transport not in self._worker_threads:
@@ -307,8 +318,11 @@ class UploadManager:
                                 previous.state_key = None
                         item.state_key = key
 
-                self.direct_transfers.upload(source, item.path, item.mtime_ms * 1_000_000,
-                                             progress, item.cancelled, on_resume_key=remember_key)
+                timings = self.direct_transfers.upload(source, item.path, item.mtime_ms * 1_000_000,
+                                                       progress, item.cancelled, on_resume_key=remember_key)
+                if timings:
+                    with self._condition:
+                        item.timings.update(timings)
             else:
                 self._upload_resumable(api, item, source, progress)
             item.sent = item.size
@@ -389,7 +403,9 @@ class UploadManager:
             item.error = None
             item.received = 0
             item.sent = item.stored
+            item.created = time.monotonic()
             item.started = item.finished = None
+            item.timings.clear()
             item.cancelled = threading.Event()
             item.transfer_id = None
             item.abort_started = False

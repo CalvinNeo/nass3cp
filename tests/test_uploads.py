@@ -304,13 +304,34 @@ class UploadTests(unittest.TestCase):
         self.assertEqual(item["link"], link)
         s3 = self.enqueue(manager, "s3.bin", 1)
         manager.receive(s3, io.BytesIO(b"x"), 1)
-        self.assertNotIn("link", self.wait_for(manager, s3, "complete"))
+        s3_item = self.wait_for(manager, s3, "complete")
+        self.assertNotIn("link", s3_item)
+        self.assertNotIn("timings", s3_item)
         broken = UploadManager(self.factory, direct_transfers=BrokenDirect(), transports=("s3", "nathole"))
         self.managers.append(broken)
         identifier = broken.enqueue({"path": "/share", "transport": "nathole", "files": [
             {"name": "broken.bin", "size": 1, "mtime_ms": 1}]})["enqueued_ids"][0]
         broken.receive(identifier, io.BytesIO(b"x"), 1)
         self.assertNotIn("link", self.wait_for(broken, identifier, "complete"))
+
+    def test_nathole_upload_timings_reset_when_a_staged_upload_is_retried(self):
+        class TimedDirect:
+            def upload(self, source, path, mtime_ns, progress, cancel, on_resume_key=None):
+                raise Nass3cpError("interrupted")
+
+        direct = TimedDirect()
+        manager = UploadManager(self.factory, direct_transfers=direct, transports=("nathole",))
+        self.managers.append(manager)
+        identifier = self.enqueue(manager, "retry.bin", 4)
+        manager.receive(identifier, io.BytesIO(b"data"), 4)
+        failed = self.wait_for(manager, identifier, "failed")
+        self.assertEqual(set(failed["timings"]), {"queue_ms", "path_check_ms", "stage_ms"})
+        self.assertNotIn("timings", manager.resume(identifier)["items"][0])
+        with patch.object(direct, "upload", return_value={"put_ms": 10, "nas_sync_ms": 0}):
+            manager.receive(identifier, io.BytesIO(b"data"), 4)
+            complete = self.wait_for(manager, identifier, "complete")
+        self.assertEqual(complete["timings"]["nas_sync_ms"], 0)
+        self.assertNotIn("put_ms", failed["timings"])
 
     def test_s3_and_nathole_uploads_use_independent_slots(self):
         entered, release = threading.Event(), threading.Event()

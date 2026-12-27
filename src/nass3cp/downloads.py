@@ -13,7 +13,7 @@ from typing import Any, Callable, Dict, Mapping, Optional
 
 from .browserstate import RateTracker, remove_resume_directory, resume_directory, sweep_resume_root
 from .client import ApiClient, download
-from .direct import link_snapshot
+from .direct import with_link_snapshot
 from .errors import DownloadCancelled, Nass3cpError, ProtocolError
 
 
@@ -59,8 +59,11 @@ class _Item:
         self.cancelled = threading.Event()
         self.artifact: Optional[Path] = None
         self.streaming = False
+        self.ready_at: Optional[float] = None
+        self.sending_started: Optional[float] = None
         self.transfer_id: Optional[str] = None
         self.abort_started = False
+        self.timings: Dict[str, int] = {}
         self.rate = RateTracker()
 
 
@@ -119,16 +122,15 @@ class DownloadManager:
             "transport": item.transport,
             "bytes_per_second": speed,
         }
-        if item.transport == "nathole":
-            link = link_snapshot(self.direct_transfers)
-            if link is not None:
-                value["link"] = link
+        if item.transport == "nathole" and item.timings:
+            value["timings"] = dict(item.timings)
         return value
 
-    def state(self) -> Dict[str, Any]:
+    def state(self, shared_link: bool = False) -> Dict[str, Any]:
         with self._condition:
-            return {"concurrency": self.concurrency,
-                    "items": [self._snapshot(item) for item in self._items.values()]}
+            state = {"concurrency": self.concurrency,
+                     "items": [self._snapshot(item) for item in self._items.values()]}
+            return with_link_snapshot(state, self.direct_transfers, shared_link)
 
     def enqueue(self, body: Mapping[str, Any]) -> Dict[str, Any]:
         transport = body.get("transport", self.transports[0])
@@ -178,6 +180,8 @@ class DownloadManager:
                 item = self._queue.popleft()
                 if item.status != "queued":
                     continue
+                if item.transport == "nathole":
+                    item.timings["queue_ms"] = round((time.monotonic() - item.created) * 1000)
                 item.status, item.phase = "preparing", "Checking file"
             self._prepare(item)
 
@@ -185,12 +189,15 @@ class DownloadManager:
         api = None
         try:
             api = _TrackedApi(self.api_factory(), item, self._condition)
+            started = time.monotonic()
             info = api.path_info(item.path)
             if not info.get("exists") or info.get("type") != "file":
                 raise DownloadError(400, "This UI downloads regular files only; folders are not supported.")
             with self._condition:
                 item.total = info["size"]
                 item.started = time.monotonic()
+                if item.transport == "nathole":
+                    item.timings["path_check_ms"] = round((item.started - started) * 1000)
             directory = resume_directory(item.id)
             if shutil.disk_usage(str(directory)).free < item.total:
                 raise Nass3cpError("Not enough local temporary disk space for this file.")
@@ -219,7 +226,10 @@ class DownloadManager:
 
             try:
                 if item.transport == "nathole":
-                    self.direct_transfers.download(item.path, str(target), progress, item.cancelled)
+                    timings = self.direct_transfers.download(item.path, str(target), progress, item.cancelled)
+                    if timings:
+                        with self._condition:
+                            item.timings.update(timings)
                 else:
                     self._download_resumable(api, item, target, progress)
             finally:
@@ -236,7 +246,8 @@ class DownloadManager:
                 item.total = item.received = target.stat().st_size
                 item.artifact = target
                 item.status, item.phase = "ready", "Ready to save"
-                deadline = time.monotonic() + self.ready_timeout
+                item.ready_at = time.monotonic()
+                deadline = item.ready_at + self.ready_timeout
                 self._condition.notify_all()
                 # Keep the concurrency slot until the browser receives this
                 # file, so blocked downloads cannot accumulate a disk cache.
@@ -299,7 +310,10 @@ class DownloadManager:
             item.error = None
             item.total = None
             item.received = item.sent = 0
+            item.created = time.monotonic()
             item.started = item.finished = None
+            item.ready_at = item.sending_started = None
+            item.timings.clear()
             item.artifact = None
             item.streaming = False
             item.transfer_id = None
@@ -350,6 +364,9 @@ class DownloadManager:
             handle = item.artifact.open("rb")
             item.status, item.phase = "sending", "Sending to browser"
             item.streaming = True
+            if item.transport == "nathole" and item.ready_at is not None:
+                item.sending_started = time.monotonic()
+                item.timings["browser_wait_ms"] = round((item.sending_started - item.ready_at) * 1000)
             item.sent, item.error = 0, None
             return item, handle
 
@@ -365,9 +382,13 @@ class DownloadManager:
             if complete:
                 item.status, item.phase = "complete", "Sent to browser"
                 item.finished = time.monotonic()
+                if item.sending_started is not None:
+                    item.timings["browser_send_ms"] = round((item.finished - item.sending_started) * 1000)
             elif not item.cancelled.is_set():
                 item.status, item.phase = "ready", "Ready to save"
                 item.error = "Browser connection interrupted. Click Save file to try again."
+                item.ready_at = time.monotonic()
+            item.sending_started = None
             self._condition.notify_all()
 
     def stop(self) -> None:

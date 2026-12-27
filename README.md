@@ -221,6 +221,8 @@ Keep the page open while files are waiting for local data or being received. Fil
 
 In **Details** for a nathole upload or download, **Client HMAC failures** and **NAS HMAC failures** show failed checks / inbound packets checked (percentage) for each end of the current tunnel. For example, `2 / 40 (5.00%)` means two packets failed authentication. The counters reset on reconnect, not per file. Older workers that do not report them show no HMAC row.
 
+To diagnose slow transfers, open **Details** and use **Copy** during a transfer and again after it finishes. The live tunnel rows show each worker's CPU (100% = one core), UDP packet rates, queues, and the share of send samples limited by congestion, the negotiated window, pacing or a paused peer. Zero stream credit is sampled separately. File timings in milliseconds cover queueing, setup, hashing, transfer, NAS writes and sync, or browser delivery. They reset on retry. Durations marked `incl.` are already part of the corresponding total. See [how to interpret the measurements](docs/nathole.md#performance-in-details).
+
 ### Download selected files in the browser
 
 Select regular files in directory listings or search results, then click **Download selected**. Selection is kept across folders and pages in the same tab. Each file downloads separately through the existing S3 pipeline, with chunk and end-to-end SHA-256 verification. This UI does not support downloading folders; recursive CLI copies remain available.

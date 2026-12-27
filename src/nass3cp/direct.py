@@ -24,6 +24,10 @@ LOG = logging.getLogger("nass3cp.direct")
 BLOCK = 64 * 1024
 
 
+def _elapsed_ms(start):
+    return round((time.monotonic() - start) * 1000)
+
+
 def _remote_path(handler):
     from .server import ApiError
     try:
@@ -57,6 +61,7 @@ def serve_download(handler):
             before = os.fstat(source.fileno())
             if not stat.S_ISREG(before.st_mode) or before.st_size > app.config.max_file_size:
                 raise ApiError(400, "invalid_file", "source is not an allowed regular file")
+            started = time.monotonic()
             digest = hashlib.sha256()
             while True:
                 if app._stop.is_set():
@@ -69,10 +74,12 @@ def serve_download(handler):
             if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
                 raise ApiError(409, "source_changed", "source changed while preparing the download")
             source.seek(0)
+            hash_ms = _elapsed_ms(started)
             handler.send_response(200)
             handler.send_header("Content-Type", "application/octet-stream")
             handler.send_header("Content-Length", str(before.st_size))
             handler.send_header("X-Nass3cp-SHA256", digest.hexdigest())
+            handler.send_header("X-Nass3cp-Hash-Ms", str(hash_ms))
             handler.send_header("Cache-Control", "no-store")
             handler.send_header("X-Content-Type-Options", "nosniff")
             handler.end_headers()
@@ -261,7 +268,9 @@ def _store_upload(handler):
     temporary = None
     record_path = None
     keep = False
+    timings = {}
     try:
+        prepare_started = time.monotonic()
         destination = app.resolve_remote(requested, write=True, overwrite=False)
         digest = hashlib.sha256()
         if raw_key is not None:
@@ -279,12 +288,14 @@ def _store_upload(handler):
                 try:
                     if part.stat().st_size != offset:
                         raise OSError("unexpected stored partial size")
+                    started = time.monotonic()
                     with part.open("rb") as stored:
                         while True:
                             data = stored.read(BLOCK)
                             if not data:
                                 break
                             digest.update(data)
+                    timings["nas_rehash_ms"] = _elapsed_ms(started)
                 except OSError as exc:
                     _discard_resume(destination, raw_key)
                     raise ApiError(409, "resume_mismatch", "the stored partial upload is unusable") from exc
@@ -301,22 +312,29 @@ def _store_upload(handler):
             temporary = Path(name)
             handle = os.fdopen(descriptor, "wb")
         remaining = length
+        write_seconds = 0.0
         with handle as output:
             if raw_key is not None:
                 _write_resume_record(record_path, {"path": destination.as_posix(), "size": total,
                                                    "mtime_ns": int(raw_mtime), "sha256": digest_header[0],
                                                    "updated_at": time.time()})
+            timings["nas_prepare_ms"] = _elapsed_ms(prepare_started)
             while remaining:
                 if app._stop.is_set():
                     raise ApiError(503, "closing", "NAS service is closing")
                 data = handler.rfile.read(min(BLOCK, remaining))
                 if not data:
                     raise ApiError(400, "incomplete_upload", "upload was interrupted")
+                started = time.monotonic()
                 output.write(data)
                 digest.update(data)
+                write_seconds += time.monotonic() - started
                 remaining -= len(data)
+            timings["nas_write_hash_ms"] = round(write_seconds * 1000)
+            started = time.monotonic()
             output.flush()
             os.fsync(output.fileno())
+            timings["nas_sync_ms"] = _elapsed_ms(started)
         if digest.hexdigest() != digest_header[0]:
             raise ApiError(400, "digest_mismatch", "upload SHA-256 does not match")
         if app.resolve_remote(requested, write=True, overwrite=False) != destination:
@@ -328,7 +346,7 @@ def _store_upload(handler):
             os.link(str(temporary), str(destination))
         except FileExistsError as exc:
             raise ApiError(409, "destination_exists", "destination already exists") from exc
-        return {"status": "complete", "size": total, "sha256": digest.hexdigest()}
+        return {"status": "complete", "size": total, "sha256": digest.hexdigest(), "timings": timings}
     except ApiError as exc:
         keep = raw_key is not None and exc.code in RESUMABLE_ERRORS
         raise
@@ -383,13 +401,17 @@ class DirectTransfers:
     @contextmanager
     def _connection(self, cancel, cancelled, progress):
         progress("waiting for nathole", 0, 0)
+        started = time.monotonic()
         while not self.lock.acquire(timeout=0.1):
             if cancel.is_set():
                 raise cancelled("Transfer cancelled")
         try:
             if cancel.is_set():
                 raise cancelled("Transfer cancelled")
-            yield self.tunnel.endpoint(cancel)
+            slot_ms = _elapsed_ms(started)
+            started = time.monotonic()
+            api = self.tunnel.endpoint(cancel)
+            yield api, {"slot_ms": slot_ms, "endpoint_ms": _elapsed_ms(started)}
         except HTTPError as exc:
             if cancel.is_set():
                 raise cancelled("Transfer cancelled") from exc
@@ -408,10 +430,15 @@ class DirectTransfers:
             self.lock.release()
 
     def download(self, path, destination, progress, cancel):
-        with self._connection(cancel, DownloadCancelled, progress) as api:
+        with self._connection(cancel, DownloadCancelled, progress) as (api, timings):
             request = Request(api.base_url + "/v1/files?" + urlencode({"path": path}, errors="surrogatepass"),
                               headers={"Authorization": "Bearer " + api.password})
+            started = time.monotonic()
             with api.opener.open(request, timeout=60) as response:
+                timings["headers_ms"] = _elapsed_ms(started)
+                hash_ms = response.headers.get("X-Nass3cp-Hash-Ms", "")
+                if re.fullmatch(r"[0-9]{1,12}", hash_ms):
+                    timings["nas_hash_ms"] = int(hash_ms)
                 raw_size = response.headers.get("Content-Length", "")
                 expected = response.headers.get("X-Nass3cp-SHA256", "")
                 if not re.fullmatch(r"[0-9]{1,20}", raw_size) or not re.fullmatch(r"[0-9a-f]{64}", expected):
@@ -422,6 +449,8 @@ class DirectTransfers:
                     raise Nass3cpError("not enough local space for this download")
                 digest, received = hashlib.sha256(), 0
                 created = False
+                body_started = time.monotonic()
+                write_seconds = 0.0
                 try:
                     with target.open("xb") as output:
                         created = True
@@ -431,8 +460,10 @@ class DirectTransfers:
                             data = response.read(min(BLOCK, size - received))
                             if not data:
                                 raise Nass3cpError("NAS download was interrupted")
+                            started = time.monotonic()
                             output.write(data)
                             digest.update(data)
+                            write_seconds += time.monotonic() - started
                             received += len(data)
                             progress("download via nathole", received, size)
                     progress("verify download", received, size)
@@ -440,6 +471,9 @@ class DirectTransfers:
                         raise DownloadCancelled("Download cancelled")
                     if digest.hexdigest() != expected:
                         raise Nass3cpError("NAS download SHA-256 does not match")
+                    timings["body_ms"] = _elapsed_ms(body_started)
+                    timings["cache_write_hash_ms"] = round(write_seconds * 1000)
+                    return timings
                 except Exception:
                     if created:
                         try:
@@ -509,9 +543,10 @@ class DirectTransfers:
             return False
 
     def upload(self, source, path, mtime_ns, progress, cancel, on_resume_key=None):
-        with self._connection(cancel, UploadCancelled, progress) as api:
+        with self._connection(cancel, UploadCancelled, progress) as (api, timings):
             source = Path(source)
             size = source.stat().st_size
+            started = time.monotonic()
             digest = hashlib.sha256()
             with source.open("rb") as handle:
                 while True:
@@ -522,8 +557,11 @@ class DirectTransfers:
                         break
                     digest.update(data)
                 expected = digest.hexdigest()
+                timings["client_hash_ms"] = _elapsed_ms(started)
                 key = resume_key(path, size, mtime_ns, expected)
+                started = time.monotonic()
                 record = self._probe_resume(api, path, key)
+                timings["probe_ms"] = _elapsed_ms(started)
                 if record is not None:
                     if on_resume_key is not None:
                         on_resume_key(key)
@@ -535,6 +573,7 @@ class DirectTransfers:
                     stored = record.get("offset")
                     if isinstance(stored, int) and not isinstance(stored, bool) and 0 <= stored <= size:
                         offset = stored
+                started = time.monotonic()
                 for attempt in range(2):
                     handle.seek(offset)
 
@@ -579,9 +618,17 @@ class DirectTransfers:
                 if (value.get("status") != "complete" or value.get("size") != size
                         or value.get("sha256") != expected):
                     raise Nass3cpError("NAS did not confirm the complete upload")
+                timings["put_ms"] = _elapsed_ms(started)
+                remote = value.get("timings")
+                if isinstance(remote, dict):
+                    for name in ("nas_prepare_ms", "nas_rehash_ms", "nas_write_hash_ms", "nas_sync_ms"):
+                        duration = remote.get(name)
+                        if type(duration) is int and 0 <= duration < 10**12:
+                            timings[name] = duration
                 if self._resume_keys.get(path) == key:
                     del self._resume_keys[path]
                 progress("upload verified", size, size)
+                return timings
 
     def close(self):
         self.tunnel.close()
@@ -596,3 +643,18 @@ def link_snapshot(direct_transfers):
     except Exception:
         return None
     return link if isinstance(link, dict) else None
+
+
+def with_link_snapshot(state, direct_transfers, shared_link):
+    """Read the common tunnel once, keeping per-item links for older clients."""
+    if direct_transfers is None:
+        return state
+    entries = [item for item in state["items"] if item["transport"] == "nathole"]
+    link = link_snapshot(direct_transfers) if entries else None
+    if link is not None:
+        if shared_link:
+            state["link"] = link
+        else:
+            for item in entries:
+                item["link"] = link
+    return state

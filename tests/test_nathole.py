@@ -206,6 +206,42 @@ class LinkStatusTests(unittest.TestCase):
         service._observe("[tunnel] TUNNEL_READY listen=127.0.0.1:5000 mutual_TLS=true")
         self.assertNotIn("transport", service.snapshot())
 
+    def test_send_samples_are_optional_numeric_and_scoped_to_one_interval(self):
+        service = ServiceProcess(PROGRAM, Path("unused.json"))
+        fields = {"worker_cpu_percent": 97.5, "tx_pps": 13400, "rx_pps": 12900, "send_samples": 40,
+                  "send_empty_pct": 0, "send_cwnd_pct": 12.5, "send_window_pct": 75,
+                  "send_rate_pct": 5, "send_ready_pct": 5, "send_paused_pct": 2.5,
+                  "stream_credit_pct": 90, "peer_paused": 1}
+        service._observe(self.STATS + " " + " ".join("%s=%s" % pair for pair in fields.items()))
+        transport = service.snapshot()["transport"]
+        self.assertEqual({name: transport[name] for name in fields}, fields)
+        service._observe(self.STATS + " worker_cpu_percent=nan tx_pps=-1 rx_pps=inf send_samples=1.5 "
+                         "send_paused_pct=150 peer_paused=2 stream_credit_pct=None extra_sample=2")
+        transport = service.snapshot()["transport"]
+        self.assertTrue(fields.keys().isdisjoint(transport))
+        self.assertNotIn("extra_sample", transport)
+        self.assertEqual(transport["cwnd"], 64)
+        json.dumps(transport, allow_nan=False)
+
+    def test_upload_queue_reads_one_link_per_poll_and_excludes_s3(self):
+        direct = Mock()
+        direct.link_status.return_value = {"state": "ready", "transport": {"tx_pps": 1234}}
+        manager = UploadManager(Mock(), direct_transfers=direct, transports=("nathole", "s3"))
+        self.addCleanup(manager.stop)
+        manager.enqueue({"path": ".", "files": [{"name": "relay", "size": 0}], "transport": "s3"})
+        direct.link_status.assert_not_called()
+        manager.enqueue({"path": ".", "files": [{"name": "a", "size": 0}, {"name": "b", "size": 0}]})
+        direct.link_status.reset_mock()
+        compact = manager.state(shared_link=True)
+        direct.link_status.assert_called_once_with()
+        self.assertEqual(compact["link"], direct.link_status.return_value)
+        self.assertTrue(all("link" not in item for item in compact["items"]))
+        legacy = manager.state()
+        self.assertNotIn("link", legacy)
+        self.assertNotIn("link", legacy["items"][0])
+        for item in legacy["items"][1:]:
+            self.assertEqual(item["link"], compact["link"])
+
     def test_hmac_rate_uses_all_inbound_checks_not_rejections_or_sent_data(self):
         service = ServiceProcess(PROGRAM, Path("unused.json"))
         service._observe(self.STATS.replace("rejected=0", "rejected=7") + " hmac_checks=40 hmac_failures=2")
@@ -286,14 +322,46 @@ class DirectFileTests(unittest.TestCase):
             source = self.base / ("local-%d" % index)
             source.write_bytes(payload)
             name = "文件-%d.dat" % index
-            self.direct.upload(str(source), name, 123456789000, lambda *args: None, threading.Event())
+            upload = self.direct.upload(str(source), name, 123456789000, lambda *args: None, threading.Event())
+            self.assertEqual(set(upload), {"slot_ms", "endpoint_ms", "client_hash_ms", "probe_ms", "put_ms",
+                                           "nas_prepare_ms", "nas_write_hash_ms", "nas_sync_ms"})
             self.assertEqual((self.config.allowed_roots[0] / name).read_bytes(), payload)
             target = self.base / ("download-%d" % index)
-            self.direct.download(name, str(target), lambda *args: None, threading.Event())
+            download = self.direct.download(name, str(target), lambda *args: None, threading.Event())
+            self.assertEqual(set(download), {"slot_ms", "endpoint_ms", "headers_ms", "nas_hash_ms", "body_ms",
+                                             "cache_write_hash_ms"})
+            for duration in (*upload.values(), *download.values()):
+                self.assertIs(type(duration), int)
+                self.assertGreaterEqual(duration, 0)
+            if not payload:
+                self.assertEqual((upload["nas_write_hash_ms"], download["cache_write_hash_ms"]), (0, 0))
             self.assertEqual(target.read_bytes(), payload)
             self.assertEqual(self.request("PUT", name, b"replacement")[0], 409)
             self.assertEqual((self.config.allowed_roots[0] / name).read_bytes(), payload)
             self.assertFalse(list(self.config.allowed_roots[0].glob(".nass3cp-direct-*.part")))
+
+    def test_legacy_or_invalid_remote_timings_do_not_affect_verified_transfers(self):
+        source = self.base / "local.bin"
+        source.write_bytes(b"data")
+        digest = hashlib.sha256(b"data").hexdigest()
+        for index, remote in enumerate((None, {"nas_prepare_ms": "90", "nas_rehash_ms": True, "nas_write_hash_ms": -1,
+                                              "nas_sync_ms": 10**12, "put_ms": -1, "unknown": 9})):
+            result = {"status": "complete", "size": 4, "sha256": digest}
+            response = io.BytesIO(b"data")
+            response.headers = {"Content-Length": "4", "X-Nass3cp-SHA256": digest}
+            if remote is not None:
+                result["timings"] = remote
+                response.headers["X-Nass3cp-Hash-Ms"] = "-13"
+            target = self.base / ("target-%d.bin" % index)
+            replies = [io.BytesIO(json.dumps(result).encode()), response]
+            with patch.object(self.direct, "_probe_resume", return_value=None), patch.object(
+                    self.api.opener, "open", side_effect=replies):
+                upload = self.direct.upload(str(source), "remote.bin", 0, lambda *args: None, threading.Event())
+                download = self.direct.download("remote.bin", str(target), lambda *args: None, threading.Event())
+            self.assertEqual(set(upload), {"slot_ms", "endpoint_ms", "client_hash_ms", "probe_ms", "put_ms"})
+            self.assertGreaterEqual(upload["put_ms"], 0)
+            self.assertNotIn("nas_hash_ms", download)
+            self.assertEqual(target.read_bytes(), b"data")
 
     def test_upload_releases_the_slot_before_reporting_success(self):
         send_json = RequestHandler._send_json
@@ -393,8 +461,10 @@ class DirectFileTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(record["offset"], half)
         seen = []
-        self.direct.upload(str(source), name, 123456789000,
-                           lambda label, done, total: seen.append((label, done)), threading.Event())
+        timings = self.direct.upload(str(source), name, 123456789000,
+                                     lambda label, done, total: seen.append((label, done)), threading.Event())
+        self.assertGreaterEqual(timings["nas_rehash_ms"], 0)
+        self.assertGreaterEqual(timings["nas_prepare_ms"], timings["nas_rehash_ms"])
         self.assertEqual((self.config.allowed_roots[0] / name).read_bytes(), payload)
         uploads = [done for label, done in seen if label == "upload via nathole"]
         self.assertTrue(uploads and uploads[0] > half)
@@ -700,6 +770,8 @@ class NatholeIntegrationTests(unittest.TestCase):
                         self.assertEqual(code, 202, data)
                         item = wait_item("uploads", upload_id, "complete")
                         self.assertEqual(item["transport"], "nathole")
+                        self.assertTrue({"queue_ms", "path_check_ms", "stage_ms", "endpoint_ms", "put_ms",
+                                         "nas_write_hash_ms", "nas_sync_ms"}.issubset(item["timings"]))
                         self.assertEqual(item["link"]["state"], "ready")
                         self.assertTrue(item["link"]["endpoint"].startswith("127.0.0.1:"))
                         self.assertEqual((config.allowed_roots[0] / "测试.bin").read_bytes(), payload)
@@ -709,6 +781,9 @@ class NatholeIntegrationTests(unittest.TestCase):
                         download_id = json.loads(data)["enqueued_ids"][0]
                         ready = wait_item("downloads", download_id, "ready")
                         self.assertEqual(ready["transport"], "nathole")
+                        self.assertTrue({"queue_ms", "path_check_ms", "endpoint_ms", "headers_ms", "nas_hash_ms",
+                                         "body_ms", "cache_write_hash_ms"}.issubset(ready["timings"]))
+                        self.assertNotIn("browser_send_ms", ready["timings"])
                         link = ready["link"]
                         self.assertEqual(link["state"], "ready")
                         self.assertEqual(link["coordinator"], n.addr_text(coordinator.address))
@@ -721,14 +796,20 @@ class NatholeIntegrationTests(unittest.TestCase):
                         self.assertEqual(len(link["samples"]), 3)
                         deadline = time.monotonic() + 15
                         while time.monotonic() < deadline:
-                            if ("nat_type" in link and "hmac_checks" in link.get("transport", {})
-                                    and "hmac_checks" in link.get("nas", {}).get("transport", {})):
+                            if ("nat_type" in link and "send_samples" in link.get("transport", {})
+                                    and "send_samples" in link.get("nas", {}).get("transport", {})):
                                 break
                             time.sleep(0.1)
                             _, _, data = request("GET", "/api/downloads")
                             link = next(value for value in json.loads(data)["items"]
                                         if value["id"] == download_id)["link"]
                         for transport in (link["transport"], link["nas"]["transport"]):
+                            self.assertGreater(transport["send_samples"], 0)
+                            for key in ("worker_cpu_percent", "tx_pps", "rx_pps", "stream_credit_pct"):
+                                self.assertGreaterEqual(transport[key], 0)
+                            shares = [value for key, value in transport.items() if key.startswith("send_")
+                                      and key.endswith("_pct")]
+                            self.assertAlmostEqual(sum(shares), 100, delta=0.31)
                             self.assertGreater(transport["hmac_checks"], 0)
                             self.assertEqual(transport["hmac_failure_rate"],
                                              transport["hmac_failures"] / transport["hmac_checks"])
@@ -736,11 +817,21 @@ class NatholeIntegrationTests(unittest.TestCase):
                         upload_link = json.loads(data)["items"][0]["link"]
                         self.assertIn("hmac_failure_rate", upload_link["transport"])
                         self.assertIn("hmac_failure_rate", upload_link["nas"]["transport"])
+                        for kind in ("uploads", "downloads"):
+                            code, _, data = request("GET", "/api/" + kind + "?link=shared")
+                            self.assertEqual(code, 200)
+                            compact = json.loads(data)
+                            self.assertIn("send_samples", compact["link"]["transport"])
+                            self.assertNotIn("link", compact["items"][0])
+                            self.assertIn("timings", compact["items"][0])
                         self.assertEqual(link["nat_mapping"], "stable")
                         self.assertEqual(link["nat_filtering"], "address-restricted-or-full-cone")
                         self.assertEqual(link["nat_type"], "NAT1/NAT2")
                         code, _, data = request("GET", "/api/downloads/" + download_id + "/file")
                         self.assertEqual((code, data), (200, payload))
+                        saved = wait_item("downloads", download_id, "complete")
+                        self.assertGreaterEqual(saved["timings"]["browser_wait_ms"], 0)
+                        self.assertGreaterEqual(saved["timings"]["browser_send_ms"], 0)
                         self.assertEqual(len(list(app.nathole.peer_directory.iterdir())), 1)
                         app.s3.assert_not_called()
                         self.assertEqual(app.s3.mock_calls, [])
