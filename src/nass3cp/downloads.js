@@ -230,6 +230,7 @@
       if (typeof transport.rto_ms === "number") add("Retransmit timeout", transport.rto_ms.toFixed(0) + " ms");
       if (typeof transport.retransmissions === "number") add("Retransmissions", String(transport.retransmissions));
       add("Recent loss", percent(transport.loss));
+      add("Client HMAC failures", formatHmacFailures(transport));
       if (typeof transport.sent_bps === "number" || typeof transport.received_bps === "number") {
         add("Throughput", rate(transport.sent_bps) + " sent · " + rate(transport.received_bps) + " received");
       }
@@ -255,6 +256,7 @@
         if (typeof remote.srtt_ms === "number") add("NAS smoothed RTT", remote.srtt_ms.toFixed(1) + " ms");
         if (typeof remote.retransmissions === "number") add("NAS retransmissions", String(remote.retransmissions));
         add("NAS recent loss", percent(remote.loss));
+        add("NAS HMAC failures", formatHmacFailures(remote));
         if (typeof remote.chunk === "number" || typeof remote.window === "number") {
           const parts = [];
           if (typeof remote.chunk === "number") parts.push(remote.chunk + " B packets");

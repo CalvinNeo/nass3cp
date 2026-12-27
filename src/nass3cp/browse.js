@@ -1,5 +1,14 @@
 "use strict";
 
+const formatHmacFailures = transport => {
+  const {hmac_checks: checks, hmac_failures: failures, hmac_failure_rate: rate} = transport;
+  if (!Number.isSafeInteger(checks) || !Number.isSafeInteger(failures)) return "";
+  if (checks === 0) return "0 / 0 (no checks yet)";
+  if (!Number.isFinite(rate)) return "";
+  const percent = rate > 0 && rate < 0.0001 ? "<0.01%" : (rate * 100).toFixed(2) + "%";
+  return failures + " / " + checks + " (" + percent + ")";
+};
+
 (() => {
   const popovers = [...document.querySelectorAll(".tool-popover")];
   const dialog = document.getElementById("transfers-dialog");

@@ -15,7 +15,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 from urllib.parse import urlsplit
 
 from . import settings as tunnel_settings
@@ -249,7 +249,7 @@ class ServiceProcess:
         self.responses: Dict[str, Any] = {}
         self.thread: Optional[threading.Thread] = None
         self.pids: Dict[str, Any] = {}
-        self.transport_sample: Any = None
+        self.transport_samples: Dict[Optional[str], Tuple[float, Dict[str, Any]]] = {}
 
     def start(self) -> None:
         validate_program(self.program)
@@ -305,7 +305,7 @@ class ServiceProcess:
                     self.link["mutual_tls"] = match.group("mutual") == "true"
                     # A new tunnel starts with fresh counters and rates.
                     self.link.pop("transport", None)
-                    self.transport_sample = None
+                    self.transport_samples.pop(None, None)
                 elif kind == "nat":
                     self.link.update(nat_mapping=match.group("mapping"),
                                      nat_filtering=match.group("filtering"), nat_type=match.group("type"))
@@ -324,7 +324,8 @@ class ServiceProcess:
     _TRANSPORT_OPTIONAL = ("cwnd_bytes", "inflight_bytes", "max_inflight_bytes", "sack_span", "queue",
                            "rate", "keepalive", "idle_timeout", "credit_limit", "block",
                            "max_streams", "stats_interval", "peer_chunk", "peer_window",
-                           "rx_chunk", "rx_window", "credit", "peer_credit", "rx_credit")
+                           "rx_chunk", "rx_window", "credit", "peer_credit", "rx_credit",
+                           "worker_pid", "hmac_checks", "hmac_failures")
 
     def _observe_transport(self, fields: str) -> None:
         """Record one periodic transport sample and derive rates from the previous one."""
@@ -343,20 +344,31 @@ class ServiceProcess:
                 continue
         if not all(name in values for name in self._TRANSPORT_FIELDS):
             return
+        checks, failures = values.get("hmac_checks"), values.get("hmac_failures")
+        if isinstance(checks, int) and isinstance(failures, int) and 0 <= failures <= checks:
+            values["hmac_failure_rate"] = failures / checks if checks else None
+        else:
+            values.pop("hmac_checks", None)
+            values.pop("hmac_failures", None)
+        worker_pid = values.pop("worker_pid", None)
+        peer = next((name for name, pid in self.pids.items() if pid == worker_pid), None)
+        if worker_pid is None and len(self.pids) == 1:
+            peer = next(iter(self.pids))
         now = time.monotonic()
-        previous = self.transport_sample
-        self.transport_sample = (now, values["sent_bytes"], values["received_bytes"],
-                                 values["retransmissions"], values["data_packets"])
+        previous = self.transport_samples.get(peer)
         if values["data_packets"] > 0:
             values["loss_total"] = round(values["retransmissions"] / values["data_packets"], 4)
         if previous is not None:
-            elapsed = now - previous[0]
+            sampled_at, counters = previous
+            elapsed = now - sampled_at
             if elapsed > 0:
-                values["sent_bps"] = int(max(0, values["sent_bytes"] - previous[1]) / elapsed)
-                values["received_bps"] = int(max(0, values["received_bytes"] - previous[2]) / elapsed)
-                packets = values["data_packets"] - previous[4]
+                values["sent_bps"] = int(max(0, values["sent_bytes"] - counters["sent_bytes"]) / elapsed)
+                values["received_bps"] = int(max(0, values["received_bytes"] - counters["received_bytes"]) / elapsed)
+                packets = values["data_packets"] - counters["data_packets"]
                 if packets > 0:
-                    values["loss"] = round(max(0, values["retransmissions"] - previous[3]) / packets, 4)
+                    retries = values["retransmissions"] - counters["retransmissions"]
+                    values["loss"] = round(max(0, retries) / packets, 4)
+        self.transport_samples[peer] = (now, values)
         self.link["transport"] = values
 
     def worker_pids(self) -> Dict[str, Any]:
@@ -364,10 +376,10 @@ class ServiceProcess:
         with self.condition:
             return dict(self.pids)
 
-    def snapshot(self) -> Dict[str, Any]:
+    def snapshot(self, peer: Optional[str] = None) -> Dict[str, Any]:
         """Return the current link facts for the local browser."""
         with self.condition:
-            endpoint = self.peers.get("nas")
+            endpoint = self.peers.get("nas" if peer is None else peer)
             if self.closed.is_set():
                 state = "stopped"
             elif self.process is None or not self.started:
@@ -376,7 +388,9 @@ class ServiceProcess:
                 state = "ready"
             else:
                 state = "waiting"
-            value = dict(self.link)
+            value = dict(self.link) if peer is None else {}
+            if peer is not None and peer in self.transport_samples:
+                value["transport"] = self.transport_samples[peer][1]
             value.update(state=state, endpoint=endpoint, retries=self.retries)
             return value
 
@@ -410,6 +424,8 @@ class ServiceProcess:
                         continue
                     with self.condition:
                         event = value.get("event")
+                        if event in ("peer_starting", "peer_retry", "peer_removed"):
+                            self.transport_samples.pop(value.get("name"), None)
                         if event == "started":
                             self.started = True
                         elif event == "peer_ready":
@@ -439,6 +455,7 @@ class ServiceProcess:
                     self.started = False
                     self.peers.clear()
                     self.pids.clear()
+                    self.transport_samples.clear()
                     self.condition.notify_all()
                 if process is not None:
                     try:
@@ -558,9 +575,9 @@ class ServerTunnels:
             value["imported_room"] = self.config.room
         return value
 
-    def link(self) -> Dict[str, Any]:
+    def link(self, peer: Optional[str] = None) -> Dict[str, Any]:
         """Describe this side of the tunnel for an authenticated client."""
-        value = self.service.snapshot()
+        value = self.service.snapshot(peer)
         value["host"] = self.host.sample(self.service.worker_pids().values())
         return value
 
@@ -635,10 +652,12 @@ class ClientTunnel:
                                    Path(__file__).resolve().parents[2] / "third_party" / "nathole" / "nat4_tunnel.py")
         self.service: Optional[ServiceProcess] = None
         self.room: Optional[str] = None
+        self.peer_name: Optional[str] = None
         self.profile_lock: Any = None
         self.closed = threading.Event()
         self.lock = threading.Lock()
         self.nas_link: Optional[Dict[str, Any]] = None
+        self.nas_endpoint: Optional[str] = None
         self.poller: Optional[threading.Thread] = None
         self.poll_lock = threading.Lock()
 
@@ -692,6 +711,7 @@ class ClientTunnel:
             write_private(profile_file, json.dumps(profile))
             remove_private_tree(folder / "nas", folder)
         self.room = profile["room"]
+        self.peer_name = "imported" if imported else profile.get("id")
         config_file = folder / ("session-" + secrets.token_hex(8) + ".json")
         peer = {"name": "nas", "role": "connect", "server": self.info["coordinator"],
                 "room": profile["room"], "id": "client", "keys": str(keys), "listen": "127.0.0.1:0"}
@@ -717,7 +737,7 @@ class ClientTunnel:
             status.update(self.service.snapshot())
             self._start_poller()
         with self.poll_lock:
-            nas = self.nas_link
+            nas = self.nas_link if self.nas_endpoint == status.get("endpoint") else None
         if nas is not None:
             status["nas"] = nas
         return status
@@ -753,8 +773,10 @@ class ClientTunnel:
                 if not endpoint:
                     continue
                 api = self._tunnel_api(endpoint)
-                request = Request(api.base_url + "/v1/nathole/link",
-                                  headers={"Authorization": "Bearer " + api.password})
+                headers = {"Authorization": "Bearer " + api.password}
+                if self.peer_name:
+                    headers["X-Nass3cp-Peer"] = self.peer_name
+                request = Request(api.base_url + "/v1/nathole/link", headers=headers)
                 with api.opener.open(request, timeout=2) as response:
                     value = json.loads(response.read(65536).decode("utf-8"))
             except Exception:
@@ -762,6 +784,7 @@ class ClientTunnel:
             if isinstance(value, dict):
                 with self.poll_lock:
                     self.nas_link = value
+                    self.nas_endpoint = endpoint
 
     def endpoint(self, cancel: threading.Event) -> Any:
         with self.lock:

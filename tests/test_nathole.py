@@ -101,6 +101,9 @@ class DisabledNatholeTests(unittest.TestCase):
 
 
 class LinkStatusTests(unittest.TestCase):
+    STATS = ("[transport] stats cwnd=64.0 inflight=12 window=256 chunk=1200 srtt_ms=None "
+             "rttvar_ms=0.0 rto_ms=300.0 retransmissions=0 data_packets=0 sent_bytes=0 "
+             "received_bytes=0 tx_queue=0 rx_queue=0 reorder=0 rejected=0")
     LINES = (
         "[client] waiting for the second peer in room nass3cp-aaaa-bbbb",
         "[client] round=1 samples=[203.0.113.5:41000, 203.0.113.5:41001, 203.0.113.5:41002] "
@@ -168,9 +171,7 @@ class LinkStatusTests(unittest.TestCase):
 
     def test_transport_stats_lines_become_rates_and_loss_estimates(self):
         service = ServiceProcess(PROGRAM, Path("unused.json"))
-        service._observe("[transport] stats cwnd=64.0 inflight=12 window=256 chunk=1200 srtt_ms=None "
-                         "rttvar_ms=0.0 rto_ms=300.0 retransmissions=0 data_packets=0 sent_bytes=0 "
-                         "received_bytes=0 tx_queue=0 rx_queue=0 reorder=0 rejected=0")
+        service._observe(self.STATS)
         transport = service.snapshot()["transport"]
         self.assertEqual((transport["cwnd"], transport["inflight"], transport["window"]), (64.0, 12, 256))
         self.assertIsNone(transport["srtt_ms"])
@@ -182,6 +183,8 @@ class LinkStatusTests(unittest.TestCase):
         self.assertEqual((transport["srtt_ms"], transport["rto_ms"]), (5.7, 100.0))
         self.assertEqual(transport["loss_total"], 0.005)
         self.assertEqual(transport["loss"], 0.005)
+        self.assertNotIn("hmac_failures", transport)
+        self.assertNotIn("hmac_failure_rate", transport)
         self.assertGreaterEqual(transport["sent_bps"], 0)
         service._observe("[transport] stats cwnd=2.0 inflight=1 window=256 chunk=1200 srtt_ms=5.7 "
                          "rttvar_ms=1.2 rto_ms=100.0 retransmissions=9 data_packets=1500 sent_bytes=1800000 "
@@ -202,6 +205,32 @@ class LinkStatusTests(unittest.TestCase):
         # A new tunnel starts with fresh counters, so stale rates never leak into it.
         service._observe("[tunnel] TUNNEL_READY listen=127.0.0.1:5000 mutual_TLS=true")
         self.assertNotIn("transport", service.snapshot())
+
+    def test_hmac_rate_uses_all_inbound_checks_not_rejections_or_sent_data(self):
+        service = ServiceProcess(PROGRAM, Path("unused.json"))
+        service._observe(self.STATS.replace("rejected=0", "rejected=7") + " hmac_checks=40 hmac_failures=2")
+        transport = service.snapshot()["transport"]
+        self.assertEqual((transport["hmac_failures"], transport["hmac_checks"]), (2, 40))
+        self.assertEqual(transport["hmac_failure_rate"], 0.05)
+        service._observe(self.STATS + " hmac_checks=1000000 hmac_failures=3")
+        self.assertEqual(service.snapshot()["transport"]["hmac_failure_rate"], 0.000003)
+        for fields in ("hmac_checks=1", "hmac_checks=1 hmac_failures=2", "hmac_checks=None hmac_failures=1"):
+            service._observe(self.STATS + " " + fields)
+            self.assertNotIn("hmac_failure_rate", service.snapshot()["transport"])
+            self.assertNotIn("hmac_failures", service.snapshot()["transport"])
+
+    def test_nas_hmac_stats_stay_with_the_reporting_tunnel(self):
+        service = ServiceProcess(PROGRAM, Path("unused.json"))
+        device = "a" * 32
+        service.pids = {"imported": 101, device: 102}
+        service._observe(self.STATS + " worker_pid=101 hmac_checks=100 hmac_failures=0")
+        service._observe(self.STATS + " worker_pid=102 hmac_checks=10 hmac_failures=2")
+        self.assertEqual(service.snapshot("imported")["transport"]["hmac_failure_rate"], 0)
+        remote = service.snapshot(device)["transport"]
+        self.assertEqual(remote["hmac_failure_rate"], 0.2)
+        self.assertNotIn("worker_pid", remote)
+        self.assertNotIn("sent_bps", remote)
+        self.assertNotIn("transport", service.snapshot("missing"))
 
 
 class HostSamplerTests(unittest.TestCase):
@@ -476,6 +505,14 @@ class DirectFileTests(unittest.TestCase):
         self.assertEqual(value["host"]["cpu_percent"], 12.5)
         self.assertEqual(value["transport"]["inflight"], 8)
         self.app.nathole.link.assert_called_once_with()
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        try:
+            connection.request("GET", "/v1/nathole/link", headers={"Authorization": "Bearer test-password",
+                                                                   "X-Nass3cp-Peer": "imported"})
+            self.assertEqual(connection.getresponse().status, 200)
+            self.app.nathole.link.assert_called_with("imported")
+        finally:
+            connection.close()
 
     def test_remote_plain_http_cannot_register_new_credentials(self):
         with patch("nass3cp.server.ipaddress.ip_address", return_value=SimpleNamespace(is_loopback=False)):
@@ -587,6 +624,8 @@ class NatholeIntegrationTests(unittest.TestCase):
         self.assertEqual((transport["sack_span"], transport["queue"]), (rudp.SACK_SPAN, rudp.QUEUE))
         self.assertEqual(transport["credit"], rudp.CREDIT_LIMIT)
         self.assertIsNone(transport["srtt_ms"])
+        self.assertEqual((transport["hmac_checks"], transport["hmac_failures"]), (0, 0))
+        self.assertIsNone(transport["hmac_failure_rate"])
 
     def test_browser_enrolls_and_transfers_through_real_supervised_tunnel(self):
         sys.path.insert(0, str(PROGRAM.parent))
@@ -681,11 +720,22 @@ class NatholeIntegrationTests(unittest.TestCase):
                         self.assertEqual(link["strategy"], "predict")
                         self.assertEqual(len(link["samples"]), 3)
                         deadline = time.monotonic() + 15
-                        while "nat_type" not in link and time.monotonic() < deadline:
-                            time.sleep(0.05)
+                        while time.monotonic() < deadline:
+                            if ("nat_type" in link and "hmac_checks" in link.get("transport", {})
+                                    and "hmac_checks" in link.get("nas", {}).get("transport", {})):
+                                break
+                            time.sleep(0.1)
                             _, _, data = request("GET", "/api/downloads")
                             link = next(value for value in json.loads(data)["items"]
                                         if value["id"] == download_id)["link"]
+                        for transport in (link["transport"], link["nas"]["transport"]):
+                            self.assertGreater(transport["hmac_checks"], 0)
+                            self.assertEqual(transport["hmac_failure_rate"],
+                                             transport["hmac_failures"] / transport["hmac_checks"])
+                        _, _, data = request("GET", "/api/uploads")
+                        upload_link = json.loads(data)["items"][0]["link"]
+                        self.assertIn("hmac_failure_rate", upload_link["transport"])
+                        self.assertIn("hmac_failure_rate", upload_link["nas"]["transport"])
                         self.assertEqual(link["nat_mapping"], "stable")
                         self.assertEqual(link["nat_filtering"], "address-restricted-or-full-cone")
                         self.assertEqual(link["nat_type"], "NAT1/NAT2")

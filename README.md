@@ -219,6 +219,8 @@ Uploads process **one file at a time**, independently of the download queue. At 
 
 Keep the page open while files are waiting for local data or being received. Files fully received by the local service keep transferring if you refresh or navigate, and the page restores their status. Browsers cannot restore access to unreceived local files after a reload: choose the same files again to reconnect matching waiting entries, or cancel them. Failed files can be retried; after a reload, select them again. The queue is not preserved across a restart of `browse`, but **Refresh folder** rebuilds the interrupted nathole uploads stored in the current folder so they can be resumed. The NAS password remains in the local client process. Uploads use the existing NAS upload API and remain subject to `allowed_roots`, filesystem permissions, and `max_file_size`.
 
+In **Details** for a nathole upload or download, **Client HMAC failures** and **NAS HMAC failures** show failed checks / inbound packets checked (percentage) for each end of the current tunnel. For example, `2 / 40 (5.00%)` means two packets failed authentication. The counters reset on reconnect, not per file. Older workers that do not report them show no HMAC row.
+
 ### Download selected files in the browser
 
 Select regular files in directory listings or search results, then click **Download selected**. Selection is kept across folders and pages in the same tab. Each file downloads separately through the existing S3 pipeline, with chunk and end-to-end SHA-256 verification. This UI does not support downloading folders; recursive CLI copies remain available.

@@ -86,6 +86,20 @@ with HTTP 409. If deletion fails, the entry stays in the queue for retry.
 Cancellation cannot undo a completed upload. Resumable uploads also trigger
 cleanup of partials untouched for 24 hours in the same directory.
 
+## HMAC failures in Details
+
+For uploads and downloads, **Details** and **Copy** include **Client HMAC
+failures** and **NAS HMAC failures** when each worker reports them. Each row
+shows `failures / checks (percentage)` for incoming UDP packets on that tunnel,
+including handshake, data, acknowledgements and keepalives. A new tunnel starts
+fresh counters. With no checks yet, there is no percentage. A nonzero rate below
+0.01% appears as `<0.01%`.
+
+Packets dropped before authentication for an unexpected source or length do not
+count. A duplicate that passes authentication counts as a check, not a failure.
+The failure rate is not a loss estimate. A zero rate is not a reason to disable
+authentication: TLS protects the byte stream, not the UDP control packets.
+
 ## First device registration
 
 The first nathole transfer automatically generates a dedicated pairing bundle on

@@ -1772,7 +1772,9 @@ class RequestHandler(BaseHTTPRequestHandler):
             if parsed.path == "/v1/nathole/link":
                 if self.app.nathole is None:
                     raise ApiError(404, "not_found", "endpoint not found")
-                self._send_json(HTTPStatus.OK, self.app.nathole.link())
+                peer = self.headers.get("X-Nass3cp-Peer")
+                link = self.app.nathole.link(peer) if peer else self.app.nathole.link()
+                self._send_json(HTTPStatus.OK, link)
                 return
             if parsed.path == "/v1/files/resume":
                 if self.app.nathole is None:
