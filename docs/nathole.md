@@ -102,6 +102,9 @@ authentication: TLS protects the byte stream, not the UDP control packets.
 
 ## Performance in Details
 
+See the [nathole performance report](nathole-performance.md) for measured
+examples of sender CPU limits, simulated latency and browser save delays.
+
 Use **Copy** during steady transfer and again after completion. The tunnel rows
 describe the **latest interval on a shared connection**, not the selected file.
 Look at the client as the sender for uploads and the NAS for downloads. Each
