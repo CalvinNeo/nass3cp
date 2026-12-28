@@ -223,6 +223,8 @@ In **Details** for a nathole upload or download, **Client HMAC failures** and **
 
 To diagnose slow transfers, open **Details** and use **Copy** during a transfer and again after it finishes. The live tunnel rows show each worker's CPU (100% = one core), UDP packet rates, queues, and the share of send samples limited by congestion, the negotiated window, pacing or a paused peer. Zero stream credit is sampled separately. File timings in milliseconds cover queueing, setup, hashing, transfer, NAS writes and sync, or browser delivery. They reset on retry. Durations marked `incl.` are already part of the corresponding total. See [how to interpret the measurements](docs/nathole.md#performance-in-details).
 
+The nathole tunnel processes ready UDP packets and TLS writes in bounded batches without delaying individual acknowledgements. Update the submodule and restart the workers on both peers to use the optimizations. See the [loopback benchmarks and platform limitations](docs/nathole-performance.md#tunnel-throughput-with-immediate-acks).
+
 ### Download selected files in the browser
 
 Select regular files in directory listings or search results, then click **Download selected**. Selection is kept across folders and pages in the same tab. Each file downloads separately through the existing S3 pipeline, with chunk and end-to-end SHA-256 verification. This UI does not support downloading folders; recursive CLI copies remain available.

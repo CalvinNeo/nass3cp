@@ -102,8 +102,12 @@ authentication: TLS protects the byte stream, not the UDP control packets.
 
 ## Performance in Details
 
-See the [nathole performance report](nathole-performance.md) for measured
-examples of sender CPU limits, simulated latency and browser save delays.
+See the [nathole performance report](nathole-performance.md#tunnel-throughput-with-immediate-acks)
+for throughput and receiver CPU measurements, simulated latency and browser save
+delays. Update the submodule on both peers and restart their workers to use the
+new scheduling and bounded I/O batches. No protocol or configuration change is
+required. Each accepted DATA packet is still authenticated and acknowledged
+immediately.
 
 Use **Copy** during steady transfer and again after completion. The tunnel rows
 describe the **latest interval on a shared connection**, not the selected file.

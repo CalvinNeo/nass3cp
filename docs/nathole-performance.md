@@ -2,18 +2,53 @@
 
 The bottleneck depends on the workload. In these tests, the browser spent most
 of a small download batch waiting to request files that were already ready.
-For large files on loopback, the sender nearly saturated one CPU core processing
-packets. At higher simulated round-trip times (RTTs), congestion window growth,
+For large files on loopback, both tunnel workers spent substantial CPU time
+processing packets. At higher simulated round-trip times (RTTs), congestion window growth,
 the limit on in-flight data and retransmissions mattered more. The measurements
 do not justify disabling HMAC or reducing the default window for all networks.
 
-These results cover [nass3cp `a275d67`](https://github.com/CalvinNeo/nass3cp/commit/a275d672f09d81e65f2626de121319bc8b325599)
+## Tunnel throughput with immediate ACKs
+
+With [nass3cp `4ad150a`](https://github.com/CalvinNeo/nass3cp/commit/4ad150a5233d492dcdf84dbe0576ead4ee5cdbc3)
+held constant, we compared [nathole `ff75089`](https://github.com/CalvinNeo/nathole/commit/ff750894ad6d1276c060380ac04a30a01c7d96e0)
+with [nathole `67909f8`](https://github.com/CalvinNeo/nathole/commit/67909f854c5b0ad074fcf409bd41487fcc23996a)
+on both peers. **Each accepted DATA packet still gets an immediate authenticated
+ACK.** Only local I/O and scheduling changed, not the wire format or ACK policy.
+
+| Loopback environment | Median throughput, old → new (MiB/s) | Gain | New upload / download medians (MiB/s) | Receiver CPU, old → new (ms/MiB) |
+|---|---:|---:|---:|---:|
+| macOS, Python 3.12.15 | 34.60 → 52.41 | +51.5% | 52.14 / 52.86 | 28.12 → 18.16 |
+| ARM64 Linux container, Python 3.13.18 | 42.51 → 90.13 | +112.0% | 89.28 / 91.19 | 22.34 → 10.31 |
+
+The new workers avoid waking an idle sender for every incoming packet. Readers
+wait for data or failure, blocked producers wake when queues drain or close,
+and the send loop keeps a single 10 ms timer for periodic checks. On supported
+selector loops, each UDP callback handles up to eight datagrams already available
+on the punched socket. The TLS bridge writes up to eight queued fragments at
+once without waiting for more. Windows and loops without a usable socket
+duplicate retain single-datagram callbacks. No new settings are required.
+
+Both environments ran on the same Apple M4 Pro. Each used four fresh supervised
+tunnels in old/new/new/old order, a 256-packet window, 1,200-byte payloads and
+no pacing cap. Each tunnel warmed up with 48 MiB in each direction, then ran
+two 64 MiB uploads and two 64 MiB downloads through the NAS file API. The table
+uses eight transfers per version per environment, excluding tunnel setup and
+browser staging or delivery. Receiver CPU measures worker user and system time
+per MiB of file data, not host CPU utilization.
+
+All 32 measured transfers (2 GiB) passed SHA-256 verification with mutual TLS
+and UDP HMAC enabled. The final worker samples for the new version, including
+warm-up, reported zero retransmissions and zero failures in 2,707,768 HMAC
+checks. These are **loopback results**, not a comparison of operating systems
+or a speed guarantee for Windows, physical NAS hardware or Internet paths.
+
+## Large files: sender CPU and per-packet work
+
+The original measurements in this and the following sections cover [nass3cp `a275d67`](https://github.com/CalvinNeo/nass3cp/commit/a275d672f09d81e65f2626de121319bc8b325599)
 and its pinned [nathole `9631a44`](https://github.com/CalvinNeo/nathole/commit/9631a44b940806ffa40f0141672c52e1b97c3da3).
 Those revisions added diagnostics and shared link snapshots without changing
 polling intervals, the protocol, windows, pacing or authentication. The tests
 did not measure a physical NAS, a public Internet path or S3.
-
-## Large files: sender CPU and per-packet work
 
 The client, coordinator and NAS service ran on one Apple M4 Pro running macOS
 and Python 3.12.15. Each of two rounds uploaded and downloaded a 96 MiB file and
@@ -55,9 +90,9 @@ one packet at a time. Each window size ran for four rounds of 20,000 ACKs.
 
 The [receive handler scans outstanding packets](https://github.com/CalvinNeo/nathole/blob/9631a44b940806ffa40f0141672c52e1b97c3da3/nat4_rudp.py#L222)
 and the [send loop scans them for timeouts](https://github.com/CalvinNeo/nathole/blob/9631a44b940806ffa40f0141672c52e1b97c3da3/nat4_rudp.py#L304).
-The next experiments should process only newly acknowledged sequence numbers
-and avoid scanning every timeout on each wakeup. Keep coverage for reordering,
-selective ACKs, backpressure, retransmission and authentication. **Zero HMAC
+The baseline for the newer comparison, `ff75089`, already processes newly
+acknowledged sequence numbers incrementally and defers timeout scans until
+the next retry is due. **Zero HMAC
 failures do not make authentication redundant.** TLS protects the byte stream;
 UDP acknowledgements and other control packets still need authentication.
 
@@ -129,6 +164,7 @@ sharing. Missing fields from older workers do not mean zero.
 | Observation | What to check first |
 |---|---|
 | Sender `tunnel CPU` near 100%, outgoing queue near capacity, packet rate flat | Per-packet CPU work. Check Client for uploads and NAS for downloads, not just the host average. |
+| Receiver `tunnel CPU` near 100% | Check NAS for uploads and Client for downloads. Compare throughput and CPU time per MiB: a faster worker can still saturate a core. |
 | Data queued, CPU available, `congestion window` dominates `send samples` | Smoothed RTT, retransmissions and window growth. Retransmissions are not a direct measure of physical packet loss. |
 | High `negotiated window` share | Actual negotiated window, packet size, RTT and CPU together. A full window does not guarantee a larger one will help. |
 | High `pacing` or `peer paused` share | Check the pacing cap or receiver backpressure, queues and write times, respectively. `queue empty` is often normal on the receiver. |
