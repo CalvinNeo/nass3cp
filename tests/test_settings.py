@@ -11,11 +11,10 @@ class SettingsTests(unittest.TestCase):
     def test_defaults_include_the_send_side_transport_limits(self):
         values = settings.defaults()
         self.assertEqual((values["chunk"], values["window"], values["queue"]), (1200, 1024, 512))
-        self.assertEqual(settings.describe()["numbers"]["chunk"], {"default": 1200, "min": 500, "max": 1370})
-        self.assertEqual(settings.describe()["numbers"]["window"], {"default": 1024, "min": 16, "max": 1024})
+        self.assertEqual(settings.describe()["numbers"]["chunk"], {"default": 1200, "min": 500})
+        self.assertEqual(settings.describe()["numbers"]["window"], {"default": 1024, "min": 16})
         self.assertEqual(values["credit"], 0)
-        self.assertEqual(settings.describe()["numbers"]["credit"],
-                         {"default": 0, "min": 0, "max": 16777216})
+        self.assertEqual(settings.describe()["numbers"]["credit"], {"default": 0, "min": 0})
 
     def test_auto_credit_omits_worker_option_but_explicit_limits_survive(self):
         for credit in (0, 65536, 1048576, 16777216):
@@ -31,9 +30,8 @@ class SettingsTests(unittest.TestCase):
         values = settings.validate({"chunk": 1000, "window": 128, "queue": 256, "credit": 4194304})
         self.assertEqual((values["chunk"], values["window"], values["queue"], values["credit"]),
                          (1000, 128, 256, 4194304))
-        for invalid in ({"chunk": 1371}, {"chunk": 499}, {"window": 8}, {"window": 1025},
-                        {"queue": 63}, {"chunk": True}, {"window": 1.5}, {"credit": 65535},
-                        {"credit": 16777217}, {"credit": False}, {"credit": -1}):
+        for invalid in ({"chunk": 499}, {"window": 8}, {"queue": 63}, {"chunk": True},
+                        {"window": 1.5}, {"credit": 65535}, {"credit": False}, {"credit": -1}):
             with self.subTest(body=invalid):
                 with self.assertRaises(ConfigError):
                     settings.validate(invalid)
@@ -43,6 +41,16 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual((peer["chunk"], peer["window"], peer["queue"], peer["credit"]),
                          (1000, 128, 256, 4194304))
         self.assertEqual(peer["strategy"], "predict")
+
+    def test_values_above_the_old_ceilings_are_kept_for_the_tunnel_to_clamp(self):
+        values = settings.validate({"chunk": 9000, "window": 4096, "queue": 100000, "credit": 67108864,
+                                    "rate_kib": 1048576, "fanout": 4096, "pps": 100000})
+        self.assertEqual((values["chunk"], values["window"], values["queue"], values["credit"]),
+                         (9000, 4096, 100000, 67108864))
+        self.assertEqual((values["rate_kib"], values["fanout"], values["pps"]), (1048576, 4096, 100000))
+        for invalid in ({"port_min": 65536}, {"port_max": 70000}):
+            with self.subTest(body=invalid), self.assertRaises(ConfigError):
+                settings.validate(invalid)
 
     def test_absent_transport_keys_keep_the_defaults(self):
         values = settings.validate({"strategy": "fanout"})

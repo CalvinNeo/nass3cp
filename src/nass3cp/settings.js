@@ -47,7 +47,6 @@
       const input = document.getElementById("settings-" + name);
       const range = describe.numbers[name] || {};
       if (range.min !== undefined) input.min = String(range.min);
-      if (range.max !== undefined) input.max = String(range.max);
       if (values[name] !== undefined) input.value = String(values[name]);
     }
     probes.value = (values.probes || []).join(", ");
