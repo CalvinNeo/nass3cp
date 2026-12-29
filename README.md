@@ -225,6 +225,10 @@ To diagnose slow transfers, open **Details** and use **Copy** during a transfer 
 
 The nathole tunnel processes ready UDP packets and TLS writes in bounded batches without delaying individual acknowledgements. Update the submodule and restart the workers on both peers to use the optimizations. See the [loopback benchmarks and platform limitations](docs/nathole-performance.md#tunnel-throughput-with-immediate-acks).
 
+For new tunnels, **Maximum packets in flight** sets a ceiling, not the initial burst. The sender starts with at most four packets and [adapts its window](docs/nathole.md#adaptive-send-windows) to the observed delivery rate and RTT. The default ceiling is 1,024 packets. Saved limits such as 256 still apply, and a peer that advertises no limits cannot raise the ceiling above 256. **Details** shows the adaptive window and negotiated maximum for each sender.
+
+**Stream credit** defaults to `0` (automatic). It follows the active window up to the negotiated limit. Saved nonzero values, including 1 MiB, stay fixed; set the field to `0` to opt in on the next tunnel. Each DATA packet still gets an immediate authenticated ACK. Three distinct packets confirmed beyond a gap can trigger a [fast retransmission](docs/nathole.md#loss-recovery-and-stream-credit) before timeout. **Details** shows each sender's credit target and how many retransmissions were fast.
+
 ### Download selected files in the browser
 
 Select regular files in directory listings or search results, then click **Download selected**. Selection is kept across folders and pages in the same tab. Each file downloads separately through the existing S3 pipeline, with chunk and end-to-end SHA-256 verification. This UI does not support downloading folders; recursive CLI copies remain available.

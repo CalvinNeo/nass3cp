@@ -344,7 +344,9 @@ class ServiceProcess:
                            "worker_pid", "hmac_checks", "hmac_failures", "worker_cpu_percent",
                            "tx_pps", "rx_pps", "send_samples", "send_empty_pct", "send_paused_pct",
                            "send_window_pct", "send_cwnd_pct", "send_rate_pct", "send_ready_pct",
-                           "stream_credit_pct", "peer_paused")
+                           "stream_credit_pct", "peer_paused", "active_window", "ssthresh",
+                           "base_rtt_ms", "delivery_bps", "send_bdp_pct", "active_credit",
+                           "fast_retransmissions")
 
     def _observe_transport(self, fields: str) -> None:
         """Record one periodic transport sample and derive rates from the previous one."""
@@ -366,13 +368,22 @@ class ServiceProcess:
                 continue
             if name.endswith("_pct") and value > 100:
                 continue
-            if name in ("send_samples", "tx_pps", "rx_pps") and not isinstance(value, int):
+            if (name in ("send_samples", "tx_pps", "rx_pps", "active_window", "delivery_bps",
+                         "active_credit", "fast_retransmissions")
+                    and not isinstance(value, int)):
                 continue
             if name == "peer_paused" and value not in (0, 1):
                 continue
             values[name] = value
         if not all(name in values for name in self._TRANSPORT_FIELDS):
             return
+        for name in ("active_window", "ssthresh"):
+            if name in values and not 1 <= values[name] <= values["window"]:
+                values.pop(name)
+        if "active_credit" in values and not 1 <= values["active_credit"] <= values.get("credit", 0) <= 16777216:
+            values.pop("active_credit")
+        if values.get("fast_retransmissions", 0) > values["retransmissions"]:
+            values.pop("fast_retransmissions")
         checks, failures = values.get("hmac_checks"), values.get("hmac_failures")
         if isinstance(checks, int) and isinstance(failures, int) and 0 <= failures <= checks:
             values["hmac_failure_rate"] = failures / checks if checks else None

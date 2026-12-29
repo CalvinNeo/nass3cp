@@ -225,6 +225,10 @@ Linux / macOS：
 
 nathole 隧道分批处理已到达的 UDP 包和待写入的 TLS 数据，每个数据包仍立即单独确认。更新两端的子模块并重启隧道进程即可使用这些优化。详见[回环实测与平台限制](docs/nathole-performance.md#tunnel-throughput-with-immediate-acks)。
 
+新隧道的 **Maximum packets in flight** 设置的是上限，不是首批发送量。发送端最多从 4 个包起步，根据实际交付速率和 RTT [动态调整窗口](docs/nathole.md#adaptive-send-windows)。默认上限为 1,024 包；已保存的 256 等限制仍然有效，对端未通告接收能力时上限不超过 256 包。**Details** 分别显示两端的动态窗口和协商上限。
+
+**Stream credit** 默认为 `0`（自动），随动态窗口调整，不超过协商上限。已保存的非零值（包括 1 MiB）仍作为固定设置；改为 `0` 后，下次建立隧道时启用自动调整。每个数据包仍立即单独认证确认。缺口之后有 3 个不同的包被确认时，可在超时前触发[快速重传](docs/nathole.md#loss-recovery-and-stream-credit)。**Details** 显示两端的单流额度目标，以及总重传中有多少次是快速重传。
+
 ### 在网页中选择文件下载
 
 在目录列表或搜索结果中勾选普通文件，点击 **Download selected**。同一标签页内切换目录或翻页会保留选择。每个文件独立下载，复用现有的 S3 流水线，以及分块和完整文件的 SHA-256 校验。网页 UI 暂不支持下载文件夹；命令行仍支持递归复制。

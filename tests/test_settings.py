@@ -10,12 +10,22 @@ from nass3cp.errors import ConfigError
 class SettingsTests(unittest.TestCase):
     def test_defaults_include_the_send_side_transport_limits(self):
         values = settings.defaults()
-        self.assertEqual((values["chunk"], values["window"], values["queue"]), (1200, 256, 512))
+        self.assertEqual((values["chunk"], values["window"], values["queue"]), (1200, 1024, 512))
         self.assertEqual(settings.describe()["numbers"]["chunk"], {"default": 1200, "min": 500, "max": 1370})
-        self.assertEqual(settings.describe()["numbers"]["window"], {"default": 256, "min": 16, "max": 1024})
-        self.assertEqual(values["credit"], 1048576)
+        self.assertEqual(settings.describe()["numbers"]["window"], {"default": 1024, "min": 16, "max": 1024})
+        self.assertEqual(values["credit"], 0)
         self.assertEqual(settings.describe()["numbers"]["credit"],
-                         {"default": 1048576, "min": 65536, "max": 16777216})
+                         {"default": 0, "min": 0, "max": 16777216})
+
+    def test_auto_credit_omits_worker_option_but_explicit_limits_survive(self):
+        for credit in (0, 65536, 1048576, 16777216):
+            with self.subTest(credit=credit), patch.object(settings, "load", return_value=settings.validate(
+                    {"credit": credit})):
+                peer = settings.apply_to_peer({"credit": 123456})
+                if credit:
+                    self.assertEqual(peer["credit"], credit)
+                else:
+                    self.assertNotIn("credit", peer)
 
     def test_transport_tuning_is_validated_and_applied_to_a_peer(self):
         values = settings.validate({"chunk": 1000, "window": 128, "queue": 256, "credit": 4194304})
@@ -23,7 +33,7 @@ class SettingsTests(unittest.TestCase):
                          (1000, 128, 256, 4194304))
         for invalid in ({"chunk": 1371}, {"chunk": 499}, {"window": 8}, {"window": 1025},
                         {"queue": 63}, {"chunk": True}, {"window": 1.5}, {"credit": 65535},
-                        {"credit": 16777217}):
+                        {"credit": 16777217}, {"credit": False}, {"credit": -1}):
             with self.subTest(body=invalid):
                 with self.assertRaises(ConfigError):
                     settings.validate(invalid)
@@ -37,5 +47,6 @@ class SettingsTests(unittest.TestCase):
     def test_absent_transport_keys_keep_the_defaults(self):
         values = settings.validate({"strategy": "fanout"})
         self.assertEqual((values["chunk"], values["window"], values["queue"], values["credit"]),
-                         (1200, 256, 512, 1048576))
+                         (1200, 1024, 512, 0))
         self.assertEqual(values["strategy"], "fanout")
+        self.assertEqual(settings.validate({"window": 256})["window"], 256)

@@ -9,6 +9,10 @@ do not justify disabling HMAC or reducing the default window for all networks.
 
 ## Tunnel throughput with immediate ACKs
 
+These measurements predate [adaptive send windows](nathole.md#adaptive-send-windows),
+incremental selective ACKs, [fast retransmission and automatic stream credit](nathole.md#loss-recovery-and-stream-credit).
+They do not measure the effect of these changes.
+
 With [nass3cp `4ad150a`](https://github.com/CalvinNeo/nass3cp/commit/4ad150a5233d492dcdf84dbe0576ead4ee5cdbc3)
 held constant, we compared [nathole `ff75089`](https://github.com/CalvinNeo/nathole/commit/ff750894ad6d1276c060380ac04a30a01c7d96e0)
 with [nathole `67909f8`](https://github.com/CalvinNeo/nathole/commit/67909f854c5b0ad074fcf409bd41487fcc23996a)
@@ -112,10 +116,10 @@ loss case dropped only the first transmission of every thousandth DATA packet.
 | 48 MiB | 40 ms | 256 | 0 / 0 | 3.87 |
 | 48 MiB | 40 ms | 64 | 0 / 0 | 1.63 |
 
-The congestion window [starts at four packets](https://github.com/CalvinNeo/nathole/blob/9631a44b940806ffa40f0141672c52e1b97c3da3/nat4_rudp.py#L92)
-and [grows by about `1/cwnd` per newly acknowledged packet](https://github.com/CalvinNeo/nathole/blob/9631a44b940806ffa40f0141672c52e1b97c3da3/nat4_rudp.py#L235).
+In the simulated revision, the congestion window [started at four packets](https://github.com/CalvinNeo/nathole/blob/9631a44b940806ffa40f0141672c52e1b97c3da3/nat4_rudp.py#L92)
+and [grew by about `1/cwnd` per newly acknowledged packet](https://github.com/CalvinNeo/nathole/blob/9631a44b940806ffa40f0141672c52e1b97c3da3/nat4_rudp.py#L235).
 It reached only about 118 packets by the end of the lossless 8 MiB runs. Even
-with a full default window, `256 × 1,200 B / 0.040 s` gives an ideal ceiling of
+with the previous window full, `256 × 1,200 B / 0.040 s` gives an ideal ceiling of
 about 7.32 MiB/s before scheduling, framing and retransmission costs.
 
 In a separate 48 MiB loopback comparison, reducing the window on both peers
@@ -166,7 +170,10 @@ sharing. Missing fields from older workers do not mean zero.
 | Sender `tunnel CPU` near 100%, outgoing queue near capacity, packet rate flat | Per-packet CPU work. Check Client for uploads and NAS for downloads, not just the host average. |
 | Receiver `tunnel CPU` near 100% | Check NAS for uploads and Client for downloads. Compare throughput and CPU time per MiB: a faster worker can still saturate a core. |
 | Data queued, CPU available, `congestion window` dominates `send samples` | Smoothed RTT, retransmissions and window growth. Retransmissions are not a direct measure of physical packet loss. |
+| Retransmissions rising | Compare changes in `fast retransmissions` and total retries on the same sender. Their difference counts timeout retries. Reordering can also trigger fast recovery. |
+| High `zero stream credit` share | Compare `stream credit target` with the negotiated ceiling and check for a saved fixed value, competing streams or slow TCP drains. A full UDP queue may already be limiting progress. |
 | High `negotiated window` share | Actual negotiated window, packet size, RTT and CPU together. A full window does not guarantee a larger one will help. |
+| High `adaptive window` share | Compare the delivery estimate and base RTT with the negotiated maximum. The adaptive limit can bind before the negotiated maximum, particularly when a gap holds back the cumulative ACK. |
 | High `pacing` or `peer paused` share | Check the pacing cap or receiver backpressure, queues and write times, respectively. `queue empty` is often normal on the receiver. |
 | Long `File setup` | Separate queueing behind other files, path checks, browser staging, direct slot wait, connection and local API setup. |
 | Long `Upload preparation`, `NAS work within PUT` or `Download headers` | Compare prehashing, resume probe, directory scan, resume metadata, partial rehash, writes and `fsync`. |

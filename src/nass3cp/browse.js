@@ -34,8 +34,28 @@ const addTunnelDiagnostics = (add, side, transport) => {
   if (Number.isFinite(transport.tx_pps) && Number.isFinite(transport.rx_pps)) {
     add(side + " UDP packets/s", transport.tx_pps + " sent · " + transport.rx_pps + " checked");
   }
+  if (Number.isSafeInteger(transport.active_window) && Number.isSafeInteger(transport.window)) {
+    add(side + " adaptive window", transport.active_window + " packets · negotiated max " + transport.window);
+  }
+  if (Number.isSafeInteger(transport.active_credit) && Number.isSafeInteger(transport.credit)) {
+    add(side + " stream credit target", transport.active_credit.toLocaleString() + " B · negotiated max " +
+      transport.credit.toLocaleString() + " B");
+  }
+  if (Number.isSafeInteger(transport.fast_retransmissions) && Number.isSafeInteger(transport.retransmissions)) {
+    add(side + " fast retransmissions", transport.fast_retransmissions + " of " + transport.retransmissions);
+  }
+  if (Number.isFinite(transport.ssthresh)) {
+    add(side + " slow-start threshold", transport.ssthresh.toFixed(1) + " packets");
+  }
+  if (Number.isSafeInteger(transport.delivery_bps) && transport.delivery_bps > 0) {
+    add(side + " delivery estimate", (transport.delivery_bps / 1048576).toFixed(2) + " MiB/s");
+  }
+  if (Number.isFinite(transport.base_rtt_ms)) {
+    add(side + " base RTT", transport.base_rtt_ms.toFixed(2) + " ms");
+  }
   if (transport.send_samples > 0) {
-    const states = [["cwnd", "congestion window"], ["window", "negotiated window"], ["rate", "pacing"],
+    const states = [["cwnd", "congestion window"], ["window", "negotiated window"],
+      ["bdp", "adaptive window"], ["rate", "pacing"],
       ["paused", "peer paused"], ["empty", "queue empty"], ["ready", "ready to send"]];
     const parts = states.map(([key, label]) => [transport["send_" + key + "_pct"], label])
       .filter(([value]) => Number.isFinite(value) && value > 0)

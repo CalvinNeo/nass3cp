@@ -303,6 +303,34 @@ class LinkStatusTests(unittest.TestCase):
         self.assertEqual(status["nas"]["host"]["cpu_percent"], 1.0)
         self.assertNotIn("test-password", json.dumps(status))
 
+    def test_adaptive_window_metrics_are_optional_and_bounded(self):
+        service = ServiceProcess(PROGRAM, Path("unused.json"))
+        fields = {"active_window": 96, "ssthresh": 32.5, "base_rtt_ms": 17.2,
+                  "delivery_bps": 3250000, "send_bdp_pct": 21.5}
+        service._observe(self.STATS + " " + " ".join("%s=%s" % pair for pair in fields.items()))
+        transport = service.snapshot()["transport"]
+        self.assertEqual({key: transport[key] for key in fields}, fields)
+        service._observe(self.STATS + " active_window=257 ssthresh=0 base_rtt_ms=nan "
+                         "delivery_bps=-1 send_bdp_pct=110")
+        self.assertTrue(fields.keys().isdisjoint(service.snapshot()["transport"]))
+        service._observe(self.STATS)
+        self.assertTrue(fields.keys().isdisjoint(service.snapshot()["transport"]))
+
+    def test_fast_retries_and_stream_target_require_valid_totals_and_limits(self):
+        service = ServiceProcess(PROGRAM, Path("unused.json"))
+        stats = self.STATS.replace("retransmissions=0 data_packets=0", "retransmissions=4 data_packets=50")
+        service._observe(stats + " fast_retransmissions=3 credit=2457600 active_credit=1228800")
+        transport = service.snapshot()["transport"]
+        self.assertEqual((transport["fast_retransmissions"], transport["active_credit"]), (3, 1228800))
+        for fields in ("", " fast_retransmissions=5 credit=100 active_credit=101",
+                       " fast_retransmissions=-1 active_credit=1024",
+                       " fast_retransmissions=2.5 credit=100 active_credit=0"):
+            service._observe(stats + fields)
+            transport = service.snapshot()["transport"]
+            self.assertNotIn("fast_retransmissions", transport)
+            self.assertNotIn("active_credit", transport)
+            self.assertEqual(transport["retransmissions"], 4)
+
     def test_upload_queue_reads_one_link_per_poll_and_excludes_s3(self):
         direct = Mock()
         direct.link_status.return_value = {"state": "ready", "transport": {"tx_pps": 1234}}
@@ -769,10 +797,15 @@ class NatholeIntegrationTests(unittest.TestCase):
         transport = service.snapshot()["transport"]
         self.assertEqual((transport["cwnd"], transport["inflight"]), (4.0, 0))
         self.assertEqual((transport["window"], transport["chunk"]), (rudp.WINDOW, rudp.CHUNK))
+        self.assertEqual((transport["active_window"], transport["ssthresh"]), (rudp.WINDOW, rudp.WINDOW))
+        self.assertEqual(transport["rx_window"], rudp.MAX_WINDOW)
+        self.assertEqual(transport["delivery_bps"], 0)
         self.assertEqual((transport["inflight_bytes"], transport["max_inflight_bytes"]),
                          (0, rudp.WINDOW * rudp.CHUNK))
         self.assertEqual((transport["sack_span"], transport["queue"]), (rudp.SACK_SPAN, rudp.QUEUE))
         self.assertEqual(transport["credit"], rudp.CREDIT_LIMIT)
+        self.assertEqual(transport["active_credit"], rudp.CREDIT_LIMIT)
+        self.assertEqual(transport["fast_retransmissions"], 0)
         self.assertIsNone(transport["srtt_ms"])
         self.assertEqual((transport["hmac_checks"], transport["hmac_failures"]), (0, 0))
         self.assertIsNone(transport["hmac_failure_rate"])
@@ -885,8 +918,9 @@ class NatholeIntegrationTests(unittest.TestCase):
                                         if value["id"] == download_id)["link"]
                         for transport in (link["transport"], link["nas"]["transport"]):
                             self.assertGreater(transport["send_samples"], 0)
-                            for key in ("worker_cpu_percent", "tx_pps", "rx_pps", "stream_credit_pct"):
+                            for key in ("worker_cpu_percent", "tx_pps", "rx_pps", "stream_credit_pct", "send_bdp_pct"):
                                 self.assertGreaterEqual(transport[key], 0)
+                            self.assertLessEqual(transport["active_window"], transport["window"])
                             shares = [value for key, value in transport.items() if key.startswith("send_")
                                       and key.endswith("_pct")]
                             self.assertAlmostEqual(sum(shares), 100, delta=0.31)

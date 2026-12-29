@@ -21,10 +21,11 @@ NUMBERS = {
     # receive limits when a tunnel starts and the smaller value wins, so raising one
     # side alone never sends packets the other side would drop.
     "chunk": (1200, 500, 1370),
-    "window": (256, 16, 1024),
+    "window": (1024, 16, 1024),
     "queue": (512, 64, 4096),
-    "credit": (1048576, 65536, 16777216),
+    "credit": (0, 0, 16777216),
 }
+MIN_FIXED_CREDIT = 65536
 SETTINGS_LIMIT = 64 * 1024
 
 
@@ -80,6 +81,8 @@ def validate(body: Any) -> Dict[str, Any]:
         item = body[name]
         if isinstance(item, bool) or not isinstance(item, int) or not low <= item <= high:
             raise ConfigError("%s must be between %d and %d" % (name, low, high))
+        if name == "credit" and 0 < item < MIN_FIXED_CREDIT:
+            raise ConfigError("credit must be 0 (automatic) or at least %d" % MIN_FIXED_CREDIT)
         values[name] = item
     if values["port_max"] - values["port_min"] < 3:
         raise ConfigError("the port range is too small")
@@ -125,6 +128,9 @@ def apply_to_peer(peer: Dict[str, Any]) -> Dict[str, Any]:
     values = load()
     peer["strategy"] = values["strategy"]
     for name in NUMBERS:
+        if name == "credit" and not values[name]:
+            peer.pop(name, None)
+            continue
         peer[name] = values[name]
     if values["probes"]:
         peer["probes"] = list(values["probes"])

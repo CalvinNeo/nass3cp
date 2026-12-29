@@ -100,6 +100,62 @@ count. A duplicate that passes authentication counts as a check, not a failure.
 The failure rate is not a loss estimate. A zero rate is not a reason to disable
 authentication: TLS protects the byte stream, not the UDP control packets.
 
+## Adaptive send windows
+
+**Maximum packets in flight** in the nathole settings applies to new tunnels.
+It defaults to 1,024 packets. Existing saved settings, including 256, are not
+silently upgraded. The local preference and the peer's advertised receive
+limit set the **negotiated maximum** for each direction. Without an advertisement
+the sender assumes a peer limit of 256. A lower local send preference still
+accepts the original 256-packet receive window for compatibility.
+
+The sender enforces two smaller limits when sending new data:
+
+- **Congestion window** limits outstanding packets. It starts at up to four.
+  When a full flight is acknowledged without loss, slow start can double the
+  window in one RTT. At the **slow-start threshold**, growth slows to about
+  one packet per RTT. The first retry of a lost flight halves the window and
+  lowers the threshold. ACKs for retries and receiver pauses do not fuel growth.
+- **Adaptive window** bounds the sequence range ahead of the cumulative ACK.
+  It starts at up to 256 packets. The sender estimates the bandwidth-delay
+  product (BDP) using acknowledged payload bytes per second and a recent low
+  RTT. The target is twice the estimated BDP in packets, subject to the
+  negotiated maximum. Shrinking the window stops new sends as necessary;
+  it does not discard data in flight or prevent retransmission.
+
+**Details** shows the delivery estimate and base RTT when available. The
+estimate is for the sending direction of the tunnel, not the file transfer
+speed. Pacing, queue backpressure and per-stream credit still apply. No extra
+probes or changes to ACK frequency are needed.
+
+## Loss recovery and stream credit
+
+The receiver tracks out-of-order packets in a rolling bitmap covering its
+receive window. Every accepted DATA packet still gets an immediate authenticated
+ACK with the low 64 bits. Later bits enter the advertised range as the cumulative
+ACK advances. The sender aligns overlapping reports and counts a sequence only
+once. Bit zero still pauses DATA and retries when the receive queue is full.
+
+After three distinct later packets have been selectively acknowledged, the
+sender gives the first gap 10–25 ms for reordering. If the gap persists and
+the timeout is not yet due, it can retry that packet once early. This uses the
+same pacing, congestion response and retry budget as timeout recovery. A short
+tail without enough evidence, or loss of the early retry, still uses the timer.
+
+**Stream credit** limits TCP payload awaiting credit from the other end. Browser
+setting `0` (the default) asks the worker to negotiate an automatic ceiling.
+The target is two active windows of payload rounded up to KiB, with a 1 MiB
+floor unless the negotiated ceiling is lower. At 1,024 packets of 1,200 bytes,
+two updated peers can use up to 2,400 KiB. A peer without a credit advertisement
+is assumed to accept only 1 MiB. Saved fixed preferences (65,536–16,777,216
+bytes) still apply and can be lowered by the peer. Change a saved `1048576`
+to `0` to enable automatic sizing on the next connection.
+
+The sender reserves up to 1 MiB per stream. Up to 16 streams share **one**
+additional pool equal to the negotiated credit above 1 MiB. A smaller target
+blocks new reads without dropping outstanding data. Only credit returned after
+the peer drains TCP, or closing the stream, releases outstanding bytes.
+
 ## Performance in Details
 
 See the [nathole performance report](nathole-performance.md#tunnel-throughput-with-immediate-acks)
@@ -127,13 +183,18 @@ only by nathole rows. Without the query parameter the API keeps returning a
   full outgoing queue and a saturated core suggest per-packet processing costs.
 - **Send samples** classify the next DATA packet roughly every 50 ms after UDP
   authentication. The first matching state wins: queue empty, peer paused,
-  negotiated window full, congestion window full, pacing, or ready to send.
+  negotiated window full, adaptive window full, congestion window full,
+  pacing, or ready to send.
   The shares are observations, not measured stall durations or loss rates.
   If CPU is low and the queue stays busy, compare the window, smoothed RTT and
-  retransmissions. `window × chunk / RTT` is only an ideal upper bound for a
-  full window, not expected file throughput.
-- **Zero stream credit** counts samples with at least one unfinished sending
-  stream out of credit. It can overlap any state. An already full UDP queue
+  retransmissions. `min(active_window, floor(cwnd)) × chunk / RTT` is only an
+  ideal upper bound for a full, in-order flight, not expected file throughput.
+- **Fast retransmissions** are a subset of total retransmissions on this tunnel,
+  not an additional packet count or proof that the original packet was lost.
+- **Stream credit target** is the current per-stream limit before sharing, not
+  the bytes remaining. **Zero stream credit** counts samples with at least one
+  unfinished sending stream unable to spend credit, including the shared limit.
+  It can overlap any state. An already full UDP queue
   means that more credit alone may not improve throughput. A paused peer
   indicates receive-side backpressure rather than packet loss.
 - **Reorder buffer** counts packets that arrived out of order and wait for a
