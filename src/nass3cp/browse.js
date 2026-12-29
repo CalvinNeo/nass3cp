@@ -49,6 +49,40 @@ const addTunnelDiagnostics = (add, side, transport) => {
   if (transport.peer_paused === 1) add(side + " peer paused", "yes");
 };
 
+const addTransportExtras = (add, side, transport) => {
+  if (typeof transport.reorder === "number") {
+    add(side + " reorder buffer", transport.reorder + " packets");
+  }
+  if (typeof transport.rttvar_ms === "number") {
+    add(side + " RTT variation", transport.rttvar_ms.toFixed(1) + " ms");
+  }
+  if (typeof transport.retransmissions_recent === "number") {
+    add(side + " retransmissions in interval", String(transport.retransmissions_recent));
+  }
+  const implied = (value, direction) => {
+    if (typeof value === "number") {
+      add(side + " implied in flight (" + direction + ")", value.toFixed(1) + " packets per RTT");
+    }
+  };
+  implied(transport.implied_inflight_send, "sending");
+  implied(transport.implied_inflight_receive, "receiving");
+};
+
+const addNasLinkStatus = (add, link) => {
+  const poll = link.nas_poll;
+  if (poll && typeof poll === "object") {
+    const parts = [poll.state === "ok" ? "ok" : poll.state + (poll.detail ? " (" + poll.detail + ")" : "")];
+    if (typeof poll.age_seconds === "number") {
+      parts.push("last success " + poll.age_seconds.toFixed(0) + " s ago");
+    }
+    add("NAS link poll", parts.join(" · "));
+  }
+  const nas = link.nas;
+  if (nas && typeof nas === "object" && !(nas.transport && typeof nas.transport === "object")) {
+    add("NAS transport stats", "not reported by the NAS worker");
+  }
+};
+
 (() => {
   const popovers = [...document.querySelectorAll(".tool-popover")];
   const dialog = document.getElementById("transfers-dialog");

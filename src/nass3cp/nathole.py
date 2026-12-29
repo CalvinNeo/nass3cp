@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -196,6 +197,20 @@ def _clock_ticks() -> float:
     return ticks if ticks > 0 else 100.0
 
 
+def _poll_failure(error: BaseException) -> str:
+    """Classify one failed NAS link request without forwarding its text."""
+    from urllib.error import HTTPError, URLError
+    if isinstance(error, HTTPError):
+        return "http_%d" % error.code
+    if isinstance(error, (TimeoutError, socket.timeout)):
+        return "timeout"
+    if isinstance(error, URLError):
+        return "timeout" if isinstance(error.reason, (TimeoutError, socket.timeout)) else "unreachable"
+    if isinstance(error, ValueError):
+        return "invalid_response"
+    return "error"
+
+
 class HostSampler:
     """NAS CPU, load and memory figures from /proc, without external dependencies."""
 
@@ -378,10 +393,18 @@ class ServiceProcess:
             if elapsed > 0:
                 values["sent_bps"] = int(max(0, values["sent_bytes"] - counters["sent_bytes"]) / elapsed)
                 values["received_bps"] = int(max(0, values["received_bytes"] - counters["received_bytes"]) / elapsed)
+                retries = max(0, values["retransmissions"] - counters["retransmissions"])
+                values["retransmissions_recent"] = retries
                 packets = values["data_packets"] - counters["data_packets"]
                 if packets > 0:
-                    retries = values["retransmissions"] - counters["retransmissions"]
-                    values["loss"] = round(max(0, retries) / packets, 4)
+                    values["loss"] = round(retries / packets, 4)
+                # Packets in flight implied by the measured rate over one smoothed round trip.
+                srtt_ms, chunk = values.get("srtt_ms"), values.get("chunk")
+                if isinstance(srtt_ms, (int, float)) and srtt_ms > 0 and isinstance(chunk, int) and chunk > 0:
+                    for name, key in (("implied_inflight_send", "sent_bps"),
+                                      ("implied_inflight_receive", "received_bps")):
+                        if values[key] > 0:
+                            values[name] = round(values[key] * srtt_ms / 1000 / chunk, 2)
         self.transport_samples[peer] = (now, values)
         self.link["transport"] = values
 
@@ -674,6 +697,7 @@ class ClientTunnel:
         self.nas_endpoint: Optional[str] = None
         self.poller: Optional[threading.Thread] = None
         self.poll_lock = threading.Lock()
+        self.nas_poll: Dict[str, Any] = {"state": "pending", "detail": None, "attempts": 0, "at": None}
 
     def _connect(self) -> None:
         imported = os.environ.get("NASS3CP_NATHOLE_KEYS")
@@ -750,6 +774,11 @@ class ClientTunnel:
         else:
             status.update(self.service.snapshot())
             self._start_poller()
+            with self.poll_lock:
+                poll = dict(self.nas_poll)
+            if poll["at"] is not None:
+                poll["age_seconds"] = round(time.monotonic() - poll["at"], 1)
+            status["nas_poll"] = poll
         with self.poll_lock:
             nas = self.nas_link if self.nas_endpoint == status.get("endpoint") else None
         if nas is not None:
@@ -775,6 +804,13 @@ class ClientTunnel:
             self.poller = threading.Thread(target=self._poll_nas, daemon=True, name="nathole-nas-link")
             self.poller.start()
 
+    def _record_poll(self, state: str, detail: Optional[str]) -> None:
+        """Remember how the last NAS link request ended, without keeping its text."""
+        with self.poll_lock:
+            previous = self.nas_poll
+            self.nas_poll = {"state": state, "detail": detail, "attempts": previous["attempts"] + 1,
+                             "at": time.monotonic() if state == "ok" else previous["at"]}
+
     def _poll_nas(self) -> None:
         """Keep the NAS side of the link fresh for the local browser panel."""
         from urllib.request import Request
@@ -793,12 +829,16 @@ class ClientTunnel:
                 request = Request(api.base_url + "/v1/nathole/link", headers=headers)
                 with api.opener.open(request, timeout=2) as response:
                     value = json.loads(response.read(65536).decode("utf-8"))
-            except Exception:
+            except Exception as exc:
+                self._record_poll("error", _poll_failure(exc))
                 continue  # An older NAS has no link endpoint, or the tunnel is busy.
             if isinstance(value, dict):
+                self._record_poll("ok", None)
                 with self.poll_lock:
                     self.nas_link = value
                     self.nas_endpoint = endpoint
+            else:
+                self._record_poll("error", "invalid_response")
 
     def endpoint(self, cancel: threading.Event) -> Any:
         with self.lock:

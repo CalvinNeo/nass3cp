@@ -169,7 +169,8 @@ class LinkStatusTests(unittest.TestCase):
                                                 "room": None, "state": "idle"})
         self.assertIsNone(DirectTransfers(SimpleNamespace(endpoint=lambda _: None)).link_status())
 
-    def test_transport_stats_lines_become_rates_and_loss_estimates(self):
+    @patch("nass3cp.nathole.time.monotonic", side_effect=[10.0, 12.0, 14.0])
+    def test_transport_stats_lines_become_rates_and_loss_estimates(self, _clock):
         service = ServiceProcess(PROGRAM, Path("unused.json"))
         service._observe(self.STATS)
         transport = service.snapshot()["transport"]
@@ -222,6 +223,85 @@ class LinkStatusTests(unittest.TestCase):
         self.assertNotIn("extra_sample", transport)
         self.assertEqual(transport["cwnd"], 64)
         json.dumps(transport, allow_nan=False)
+
+    def test_interval_counters_and_implied_in_flight_use_the_previous_sample(self):
+        service = ServiceProcess(PROGRAM, Path("unused.json"))
+        first = ("[transport] stats cwnd=4.0 inflight=0 window=256 chunk=1200 srtt_ms=40.0 "
+                 "rttvar_ms=5.0 rto_ms=100.0 retransmissions=0 data_packets=0 sent_bytes=0 "
+                 "received_bytes=0 tx_queue=0 rx_queue=0 reorder=0 rejected=0")
+        busy = ("[transport] stats cwnd=2.0 inflight=2 window=256 chunk=1200 srtt_ms=40.0 "
+                "rttvar_ms=5.0 rto_ms=100.0 retransmissions=3 data_packets=100 sent_bytes=240000 "
+                "received_bytes=120000 tx_queue=0 rx_queue=0 reorder=1 rejected=0")
+        idle = ("[transport] stats cwnd=2.0 inflight=0 window=256 chunk=1200 srtt_ms=40.0 "
+                "rttvar_ms=5.0 rto_ms=100.0 retransmissions=3 data_packets=100 sent_bytes=240000 "
+                "received_bytes=120000 tx_queue=0 rx_queue=0 reorder=0 rejected=0")
+        with patch("nass3cp.nathole.time.monotonic", side_effect=[10.0, 12.0, 14.0]):
+            service._observe(first)
+            service._observe(busy)
+            transferring = service.snapshot()["transport"]
+            service._observe(idle)
+        transport = service.snapshot()["transport"]
+        self.assertEqual((transferring["sent_bps"], transferring["received_bps"]), (120000, 60000))
+        self.assertEqual(transferring["retransmissions_recent"], 3)
+        self.assertEqual(transferring["loss"], 0.03)
+        # 120000 B/s over 40 ms with 1200 B packets is four packets per round trip.
+        self.assertEqual(transferring["implied_inflight_send"], 4.0)
+        self.assertEqual(transferring["implied_inflight_receive"], 2.0)
+        self.assertEqual((transport["sent_bps"], transport["received_bps"]), (0, 0))
+        self.assertEqual(transport["retransmissions_recent"], 0)
+        self.assertNotIn("loss", transport)
+        self.assertNotIn("implied_inflight_send", transport)
+        self.assertNotIn("implied_inflight_receive", transport)
+        json.dumps(transport, allow_nan=False)
+
+    def test_nas_link_poll_status_classifies_failures_without_forwarding_text(self):
+        tunnel = ClientTunnel(Mock(), {"server_id": "a" * 32, "coordinator": "127.0.0.1:40000"})
+        tunnel.service = Mock()
+        tunnel.service.snapshot.return_value = {"endpoint": "127.0.0.1:5000"}
+        tunnel.peer_name = "imported"
+
+        class Once:
+            def __init__(self):
+                self.calls = 0
+
+            def wait(self, timeout=None):
+                self.calls += 1
+                return self.calls > 1
+
+        tunnel.closed = Once()
+        failure = HTTPError("http://127.0.0.1:5000/v1/nathole/link", 404, "Not Found", {}, None)
+        with patch.object(ClientTunnel, "_tunnel_api", side_effect=failure):
+            tunnel._poll_nas()
+        with patch.object(ClientTunnel, "_start_poller"):
+            status = tunnel.link_status()
+        self.assertEqual((status["nas_poll"]["state"], status["nas_poll"]["detail"]), ("error", "http_404"))
+        self.assertEqual(status["nas_poll"]["attempts"], 1)
+        self.assertNotIn("age_seconds", status["nas_poll"])
+        self.assertNotIn("nas", status)
+        self.assertNotIn("127.0.0.1", json.dumps(status["nas_poll"]))
+
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def read(self, limit):
+                return json.dumps({"state": "ready", "host": {"cpu_percent": 1.0}}).encode("utf-8")
+
+        api = SimpleNamespace(base_url="http://127.0.0.1:5000", password="test-password",
+                              opener=SimpleNamespace(open=lambda request, timeout: Response()))
+        tunnel.closed = Once()
+        with patch.object(ClientTunnel, "_tunnel_api", return_value=api):
+            tunnel._poll_nas()
+        with patch.object(ClientTunnel, "_start_poller"):
+            status = tunnel.link_status()
+        self.assertEqual(status["nas_poll"]["state"], "ok")
+        self.assertEqual(status["nas_poll"]["attempts"], 2)
+        self.assertIn("age_seconds", status["nas_poll"])
+        self.assertEqual(status["nas"]["host"]["cpu_percent"], 1.0)
+        self.assertNotIn("test-password", json.dumps(status))
 
     def test_upload_queue_reads_one_link_per_poll_and_excludes_s3(self):
         direct = Mock()

@@ -231,6 +231,7 @@
       if (typeof transport.rto_ms === "number") add("Retransmit timeout", transport.rto_ms.toFixed(0) + " ms");
       if (typeof transport.retransmissions === "number") add("Retransmissions", String(transport.retransmissions));
       add("Recent loss", percent(transport.loss));
+      addTransportExtras(add, "Client", transport);
       add("Client HMAC failures", formatHmacFailures(transport));
       addTunnelDiagnostics(add, "Client", transport);
       if (typeof transport.sent_bps === "number" || typeof transport.received_bps === "number") {
@@ -240,6 +241,7 @@
         add("Queues", transport.tx_queue + " out · " + transport.rx_queue + " in");
       }
     }
+    addNasLinkStatus(add, link);
     const nas = link.nas;
     if (nas && typeof nas === "object") {
       const host = nas.host && typeof nas.host === "object" ? nas.host : {};
@@ -258,6 +260,7 @@
         if (typeof remote.srtt_ms === "number") add("NAS smoothed RTT", remote.srtt_ms.toFixed(1) + " ms");
         if (typeof remote.retransmissions === "number") add("NAS retransmissions", String(remote.retransmissions));
         add("NAS recent loss", percent(remote.loss));
+        addTransportExtras(add, "NAS", remote);
         add("NAS HMAC failures", formatHmacFailures(remote));
         addTunnelDiagnostics(add, "NAS", remote);
         if (typeof remote.tx_queue === "number" && typeof remote.rx_queue === "number") {

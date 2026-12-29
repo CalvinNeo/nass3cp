@@ -136,6 +136,21 @@ only by nathole rows. Without the query parameter the API keeps returning a
   stream out of credit. It can overlap any state. An already full UDP queue
   means that more credit alone may not improve throughput. A paused peer
   indicates receive-side backpressure rather than packet loss.
+- **Reorder buffer** counts packets that arrived out of order and wait for a
+  missing one. A nonzero value during a transfer means a lost packet holds back
+  delivery until it is retransmitted.
+- **RTT variation** is the smoothed deviation behind the retransmit timeout.
+- **Retransmissions in interval** counts retransmissions since the previous
+  sample. **Recent loss** divides the same count by the data packets of that
+  interval and is omitted when the interval sent none.
+- **Implied in flight** is `rate × smoothed RTT ÷ packet size` for the sending
+  and receiving direction. Compare it with the congestion window: a value at the
+  window floor means the sender is window-limited, a much smaller value means it
+  had less data queued. The smoothed RTT only updates while that side sends
+  data, so a side that only receives can show a stale RTT.
+- **NAS link poll** reports whether the NAS answered the link request and how the
+  last attempt ended, without forwarding its text. **NAS transport stats**
+  appears when the NAS answered but its worker reports no transport samples.
 
 **File timings** belong to one queue entry and reset on retry. Values are rounded
 wall-clock milliseconds, including zero. Direct HTTP timings become available
