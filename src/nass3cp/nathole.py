@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 from . import settings as tunnel_settings
 from .config import NatholeConfig
 from .errors import ConfigError, Nass3cpError
+from .transferstats import REPORT_FLOATS, REPORT_INTS
 
 
 LOG = logging.getLogger("nass3cp.nathole")
@@ -266,6 +267,7 @@ class ServiceProcess:
         self.thread: Optional[threading.Thread] = None
         self.pids: Dict[str, Any] = {}
         self.transport_samples: Dict[Optional[str], Tuple[float, Dict[str, Any]]] = {}
+        self.on_transport = None
 
     def start(self) -> None:
         validate_program(self.program)
@@ -345,8 +347,7 @@ class ServiceProcess:
                            "tx_pps", "rx_pps", "send_samples", "send_empty_pct", "send_paused_pct",
                            "send_window_pct", "send_cwnd_pct", "send_rate_pct", "send_ready_pct",
                            "stream_credit_pct", "peer_paused", "active_window", "ssthresh",
-                           "base_rtt_ms", "delivery_bps", "send_bdp_pct", "active_credit",
-                           "fast_retransmissions")
+                           "base_rtt_ms", "delivery_bps", "send_bdp_pct", "active_credit") + REPORT_INTS + REPORT_FLOATS
 
     def _observe_transport(self, fields: str) -> None:
         """Record one periodic transport sample and derive rates from the previous one."""
@@ -368,8 +369,9 @@ class ServiceProcess:
                 continue
             if name.endswith("_pct") and value > 100:
                 continue
-            if (name in ("send_samples", "tx_pps", "rx_pps", "active_window", "delivery_bps",
-                         "active_credit", "fast_retransmissions")
+            if name in REPORT_INTS and (not isinstance(value, int) or value > 2 ** 53 - 1):
+                continue
+            if (name in ("send_samples", "tx_pps", "rx_pps", "active_window", "delivery_bps", "active_credit")
                     and not isinstance(value, int)):
                 continue
             if name == "peer_paused" and value not in (0, 1):
@@ -377,10 +379,23 @@ class ServiceProcess:
             values[name] = value
         if not all(name in values for name in self._TRANSPORT_FIELDS):
             return
-        for name in ("active_window", "ssthresh"):
+        if (values.get("sample_epoch", 0) >= 2 ** 48 or values.get("sample_no") == 0
+                or not 0 < values.get("sample_ms", 1) <= 60000):
+            for name in ("sample_epoch", "sample_no", "sample_ms"):
+                values.pop(name, None)
+        for name in ("active_window", "ssthresh", "cwnd_mean", "cwnd_min"):
             if name in values and not 1 <= values[name] <= values["window"]:
                 values.pop(name)
-        if "active_credit" in values and not 1 <= values["active_credit"] <= values.get("credit", 0) <= 16777216:
+        for name, limit in (("tx_data_mean_bytes", "chunk"), ("rx_data_mean_bytes", "rx_chunk")):
+            if name in values and not 0 < values[name] <= values.get(limit, 0):
+                values.pop(name)
+        if values.get("rx_missing", 0) > values.get("rx_settled", 0):
+            values.pop("rx_missing")
+        if "udp_rcvbuf" in values and not 0 < values["udp_rcvbuf"] <= 2 ** 32:
+            values.pop("udp_rcvbuf")
+        if values.get("buffer_budget_mib") == 0:
+            values.pop("buffer_budget_mib")
+        if "active_credit" in values and not 1 <= values["active_credit"] <= values.get("credit", 0) <= 65535 * 1024:
             values.pop("active_credit")
         if values.get("fast_retransmissions", 0) > values["retransmissions"]:
             values.pop("fast_retransmissions")
@@ -394,8 +409,15 @@ class ServiceProcess:
         peer = next((name for name, pid in self.pids.items() if pid == worker_pid), None)
         if worker_pid is None and len(self.pids) == 1:
             peer = next(iter(self.pids))
+        if worker_pid is not None and peer is None and (self.pids or self.on_transport is not None):
+            return
         now = time.monotonic()
         previous = self.transport_samples.get(peer)
+        if previous and previous[1].get("sample_epoch") != values.get("sample_epoch"):
+            previous = None
+        if (previous and "sample_epoch" in values and "sample_no" in values
+                and values["sample_no"] <= previous[1].get("sample_no", 0)):
+            return
         if values["data_packets"] > 0:
             values["loss_total"] = round(values["retransmissions"] / values["data_packets"], 4)
         if previous is not None:
@@ -418,6 +440,8 @@ class ServiceProcess:
                             values[name] = round(values[key] * srtt_ms / 1000 / chunk, 2)
         self.transport_samples[peer] = (now, values)
         self.link["transport"] = values
+        if self.on_transport is not None and peer == "nas" and peer in self.peers:
+            self.on_transport("client", values)
 
     def worker_pids(self) -> Dict[str, Any]:
         """Return the current tunnel worker process identifiers."""
@@ -438,7 +462,8 @@ class ServiceProcess:
                 state = "waiting"
             value = dict(self.link) if peer is None else {}
             if peer is not None and peer in self.transport_samples:
-                value["transport"] = self.transport_samples[peer][1]
+                sampled_at, transport = self.transport_samples[peer]
+                value["transport"] = dict(transport, sample_age_ms=round((time.monotonic() - sampled_at) * 1000))
             value.update(state=state, endpoint=endpoint, retries=self.retries)
             return value
 
@@ -474,6 +499,8 @@ class ServiceProcess:
                         event = value.get("event")
                         if event in ("peer_starting", "peer_retry", "peer_removed"):
                             self.transport_samples.pop(value.get("name"), None)
+                            if value.get("name") == "nas":
+                                self.link.pop("transport", None)
                         if event == "started":
                             self.started = True
                         elif event == "peer_ready":
@@ -504,6 +531,7 @@ class ServiceProcess:
                     self.peers.clear()
                     self.pids.clear()
                     self.transport_samples.clear()
+                    self.link.pop("transport", None)
                     self.condition.notify_all()
                 if process is not None:
                     try:
@@ -607,6 +635,10 @@ class ServerTunnels:
         for peer in peers:
             # rate_kib 0 asks the tunnel worker for no pacing cap on this side either.
             peer.update(role="serve", server=self.config.server, id="nas", target=self.target, rate_kib=0)
+            for name in ("chunk", "window", "queue", "credit", "buffer_budget_mib"):
+                value = getattr(self.config, name)
+                if value is not None:
+                    peer[name] = value
         return {"version": 1, "peers": peers}
 
     def room(self, identifier: str) -> str:
@@ -705,9 +737,10 @@ class ClientTunnel:
         self.closed = threading.Event()
         self.lock = threading.Lock()
         self.nas_link: Optional[Dict[str, Any]] = None
-        self.nas_endpoint: Optional[str] = None
+        self.nas_source = None
         self.poller: Optional[threading.Thread] = None
         self.poll_lock = threading.Lock()
+        self._transfer_observer = None
         self.nas_poll: Dict[str, Any] = {"state": "pending", "detail": None, "attempts": 0, "at": None}
 
     def _connect(self) -> None:
@@ -769,12 +802,34 @@ class ClientTunnel:
         configuration = {"version": 1, "peers": [peer]}
         write_private(config_file, json.dumps(configuration))
         self.service = ServiceProcess(self.program, config_file)
+        self.service.on_transport = self._observe_transfer
         try:
             self.service.start()
         except Exception:
             self.service = None
             config_file.unlink()
             raise
+
+    def watch_transfer(self, observer):
+        """The direct slot serializes file bodies, including both transfer directions."""
+        with self.poll_lock:
+            self._transfer_observer = observer
+
+        def unsubscribe():
+            with self.poll_lock:
+                if self._transfer_observer is observer:
+                    self._transfer_observer = None
+
+        return unsubscribe
+
+    def _observe_transfer(self, side, transport):
+        with self.poll_lock:
+            observer = self._transfer_observer
+        if observer is not None and isinstance(transport, dict):
+            try:
+                observer(side, transport)
+            except Exception:
+                LOG.debug("Skipping an invalid nathole transfer sample")
 
     def link_status(self) -> Dict[str, Any]:
         """Describe the current tunnel for the local browser without credentials."""
@@ -790,10 +845,10 @@ class ClientTunnel:
             if poll["at"] is not None:
                 poll["age_seconds"] = round(time.monotonic() - poll["at"], 1)
             status["nas_poll"] = poll
-        with self.poll_lock:
-            nas = self.nas_link if self.nas_endpoint == status.get("endpoint") else None
-        if nas is not None:
-            status["nas"] = nas
+            source = status.get("endpoint"), self.service.worker_pids().get("nas")
+            with self.poll_lock:
+                if source == self.nas_source and self.nas_link is not None:
+                    status["nas"] = self.nas_link
         return status
 
     def _tunnel_api(self, endpoint: str) -> Any:
@@ -833,13 +888,18 @@ class ClientTunnel:
                 endpoint = service.snapshot().get("endpoint")
                 if not endpoint:
                     continue
+                source = endpoint, service.worker_pids().get("nas")
                 api = self._tunnel_api(endpoint)
                 headers = {"Authorization": "Bearer " + api.password}
                 if self.peer_name:
                     headers["X-Nass3cp-Peer"] = self.peer_name
                 request = Request(api.base_url + "/v1/nathole/link", headers=headers)
+                requested_at = time.monotonic()
                 with api.opener.open(request, timeout=2) as response:
                     value = json.loads(response.read(65536).decode("utf-8"))
+                if service is not self.service or source != (service.snapshot().get("endpoint"),
+                                                            service.worker_pids().get("nas")):
+                    continue
             except Exception as exc:
                 self._record_poll("error", _poll_failure(exc))
                 continue  # An older NAS has no link endpoint, or the tunnel is busy.
@@ -847,7 +907,12 @@ class ClientTunnel:
                 self._record_poll("ok", None)
                 with self.poll_lock:
                     self.nas_link = value
-                    self.nas_endpoint = endpoint
+                    self.nas_source = source
+                report = value.get("transport")
+                if (isinstance(report, dict) and type(report.get("sample_age_ms")) is int
+                        and report["sample_age_ms"] >= 0):
+                    age = report["sample_age_ms"] + round(1000 * (time.monotonic() - requested_at))
+                    self._observe_transfer("nas", dict(report, sample_age_ms=age))
             else:
                 self._record_poll("error", "invalid_response")
 

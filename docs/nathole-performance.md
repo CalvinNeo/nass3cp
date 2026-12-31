@@ -29,8 +29,9 @@ wait for data or failure, blocked producers wake when queues drain or close,
 and the send loop keeps a single 10 ms timer for periodic checks. On supported
 selector loops, each UDP callback handles up to eight datagrams already available
 on the punched socket. The TLS bridge writes up to eight queued fragments at
-once without waiting for more. Windows and loops without a usable socket
-duplicate retain single-datagram callbacks. No new settings are required.
+once without waiting for more. At those revisions, Windows and loops without a
+usable socket duplicate retained single-datagram callbacks. Current workers also
+try batching on Windows and fall back if the socket cannot be duplicated.
 
 Both environments ran on the same Apple M4 Pro. Each used four fresh supervised
 tunnels in old/new/new/old order, a 256-packet window, 1,200-byte payloads and
@@ -156,6 +157,37 @@ construction. Reusing a client for the same endpoint is worth testing, provided
 it preserves loopback validation, proxy isolation and redirect rejection, and
 invalidates the client on reconnect.
 
+## Is 6 MiB/s a CPU ceiling?
+
+Not from a single partial-load sample. For example, `3,570 / 0.651 × 1,200 /
+1,048,576 ≈ 6.28 MiB/s` assumes that every packet carries a full DATA payload
+and that packet rate scales linearly with worker CPU. **UDP packets/s** also
+counts control traffic, and the receive count is HMAC checks, not delivered
+DATA. A worker at 65.1% of one core might still be waiting on the other end,
+the network or its application. A snapshot taken after the transfer shows
+idle traffic, not the CPU cost of that file.
+
+Start with **File average** and each worker's **peak TX** or **peak RX**.
+Compare the observed DATA rate, mean payload size, CPU and sender limits from
+the same interval. If one worker stays near a full core while the sender has
+data ready and throughput stops growing, per-packet CPU cost is a plausible
+limit. Otherwise look at the send-state shares, stream credit, backoffs, RTT
+and the recovery evidence below. The two workers' peaks need not coincide.
+
+Increasing DATA from 1,200 to 1,370 bytes adds 14.2% capacity **at the same
+full-packet rate**, not necessarily 14.2% more file throughput. With the
+85-byte transport header and HMAC plus 28 bytes of IPv4/UDP overhead, the
+larger packet needs a 1,483-byte path MTU to avoid fragmentation. There is no
+automatic MTU fallback. Both sides must allow the size, and the NAS requests
+the sending size on downloads. See [transport settings](nathole.md#transport-settings).
+
+There is no measured 30% gain from combining ACKs, 45% combined gain or
+linear scaling guarantee for multiple tunnels here. Larger batches can delay
+other callbacks. Multiple workers still share the path, storage and CPU.
+Unconditionally retransmitting every apparent SACK hole can turn reordering
+into needless retries. The current defaults remain eight datagrams per batch,
+one immediate authenticated ACK per DATA packet and a 1,200-byte DATA payload.
+
 ## Diagnosing a live transfer
 
 Update nass3cp and its submodule on both machines, restart the NAS service and
@@ -170,7 +202,10 @@ sharing. Missing fields from older workers do not mean zero.
 | Sender `tunnel CPU` near 100%, outgoing queue near capacity, packet rate flat | Per-packet CPU work. Check Client for uploads and NAS for downloads, not just the host average. |
 | Receiver `tunnel CPU` near 100% | Check NAS for uploads and Client for downloads. Compare throughput and CPU time per MiB: a faster worker can still saturate a core. |
 | Data queued, CPU available, `congestion window` dominates `send samples` | Smoothed RTT, retransmissions and window growth. Retransmissions are not a direct measure of physical packet loss. |
-| Retransmissions rising | Compare changes in `fast retransmissions` and total retries on the same sender. Their difference counts timeout retries. Reordering can also trigger fast recovery. |
+| Retransmissions rising | Compare `sampled retries`, `backoffs` and `timeout patterns` on the sender. A tail timeout with duplicate DATA at the receiver is consistent with an ACK arriving late or not at all. It does not prove this cause. |
+| Consecutive timeouts or later SACK seen | Check for bursts of late arrivals and open gaps at the receiver. A later SACK proves a later packet arrived, not that earlier packets are permanently lost. |
+| ACK wait approaches the timeout | Compare the receiver's local ACK preparation and both workers' event-loop lag. Send-to-confirmation time includes the network and scheduling on both ends. |
+| UDP gaps age out | Check both workers' lag, HMAC failures and actual receive buffers before attributing gaps to the path. Kernel drops and extreme reordering are also possible. |
 | High `zero stream credit` share | Compare `stream credit target` with the negotiated ceiling and check for a saved fixed value, competing streams or slow TCP drains. A full UDP queue may already be limiting progress. |
 | High `negotiated window` share | Actual negotiated window, packet size, RTT and CPU together. A full window does not guarantee a larger one will help. |
 | High `adaptive window` share | Compare the delivery estimate and base RTT with the negotiated maximum. The adaptive limit can bind before the negotiated maximum, particularly when a gap holds back the cumulative ACK. |
@@ -180,14 +215,16 @@ sharing. Missing fields from older workers do not mean zero.
 | Short `Download body`, long wait in `Browser delivery` | Browser polling, save policy or manual action rather than network throughput. |
 
 The tunnel workers sample about every 50 ms and report about every two seconds.
-The live rows describe the latest interval for the shared tunnel, not a file's
-history. Send states are mutually exclusive; zero stream credit is measured
-separately and can overlap them. File timings stay with the queue entry and
-reset on retry. Durations marked `incl.` are already part of their totals. See
+The file rows preserve complete interval measurements and sampled counter
+differences after completion. The live rows mix recent rates and cumulative
+connection counters. Send states are mutually exclusive; zero stream credit is
+measured separately and can overlap them. File measurements stay with the queue
+entry and reset on retry. Durations marked `incl.` are part of their totals. See
 the [Details field definitions](nathole.md#performance-in-details).
 
 To limit monitoring overhead, the browser requests one shared link snapshot per
-queue poll. Older clients can still request per-item links. With 1,000 synthetic
+queue poll. Older clients can still request per-item links. Before the addition
+of per-file performance summaries, with 1,000 synthetic
 upload records and both peers reporting, the same information took 502,807
 bytes of JSON instead of 3,224,083 (about 84% less). Median local response
 construction and encoding time fell from 24.92 to 8.11 ms. This measures the

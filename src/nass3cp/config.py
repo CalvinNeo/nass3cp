@@ -170,6 +170,11 @@ class NatholeConfig:
     keys_dir: Optional[Path] = None
     room: str = "nass3cp"
     trusted_http_registration: bool = False
+    chunk: Optional[int] = None
+    window: Optional[int] = None
+    queue: Optional[int] = None
+    credit: Optional[int] = None
+    buffer_budget_mib: Optional[int] = None
 
 
 def _load_nathole(raw: Any, base: Path) -> Optional[NatholeConfig]:
@@ -207,8 +212,14 @@ def _load_nathole(raw: Any, base: Path) -> Optional[NatholeConfig]:
     trusted = raw.get("trusted_http_registration", False)
     if not isinstance(trusted, bool):
         raise ConfigError("nathole.trusted_http_registration must be a boolean")
+    transport = {}
+    for name in ("chunk", "window", "queue", "credit", "buffer_budget_mib"):
+        if name in raw:
+            if name == "credit" and type(raw[name]) is int and raw[name] == 0:
+                continue
+            transport[name] = _positive_int(raw, name, 1)
     return NatholeConfig("%s:%d" % (host, port), program,
-                         _path_from_config(keys, base) if keys else None, room, trusted)
+                         _path_from_config(keys, base) if keys else None, room, trusted, **transport)
 
 
 @dataclass(frozen=True)

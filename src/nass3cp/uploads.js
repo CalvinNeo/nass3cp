@@ -150,12 +150,14 @@
   function linkText(value) {
     return typeof value === "string" ? value : (typeof value === "number" ? String(value) : "");
   }
-  function linkFields(link, timings) {
+  function linkFields(link, item) {
     const states = {idle: "Not started", starting: "Starting", waiting: "Waiting for the peer (hole punching)",
       ready: "Ready", stopped: "Stopped"};
     const fields = [["State", states[link.state] || linkText(link.state) || "Unknown"]];
     const add = (label, value) => { if (value) fields.push([label, value]); };
-    addFileTimings(add, timings);
+    addFilePerformance(add, item, true);
+    addFileTimings(add, item.timings);
+    if (item.performance) add("Live tunnel", item.link ? "Shared · latest interval and counters since connection" : "Unavailable");
     add("Coordinator", linkText(link.coordinator));
     add("Room", linkText(link.room));
     add("NAS identity", linkText(link.nas_id));
@@ -218,7 +220,7 @@
       if (typeof transport.srtt_ms === "number") add("Smoothed RTT", transport.srtt_ms.toFixed(1) + " ms");
       if (typeof transport.rto_ms === "number") add("Retransmit timeout", transport.rto_ms.toFixed(0) + " ms");
       if (typeof transport.retransmissions === "number") add("Retransmissions", String(transport.retransmissions));
-      add("Recent loss", percent(transport.loss));
+      add("Recent retry ratio", percent(transport.loss));
       addTransportExtras(add, "Client", transport);
       add("Client HMAC failures", formatHmacFailures(transport));
       addTunnelDiagnostics(add, "Client", transport);
@@ -247,7 +249,7 @@
         if (typeof remote.inflight === "number") add("NAS in flight", remote.inflight + " packets");
         if (typeof remote.srtt_ms === "number") add("NAS smoothed RTT", remote.srtt_ms.toFixed(1) + " ms");
         if (typeof remote.retransmissions === "number") add("NAS retransmissions", String(remote.retransmissions));
-        add("NAS recent loss", percent(remote.loss));
+        add("NAS recent retry ratio", percent(remote.loss));
         addTransportExtras(add, "NAS", remote);
         add("NAS HMAC failures", formatHmacFailures(remote));
         addTunnelDiagnostics(add, "NAS", remote);
@@ -300,8 +302,8 @@
   }
   function updateLink(view, item) {
     const link = item && item.transport === "nathole" && item.link && typeof item.link === "object" ? item.link : null;
-    view.details.hidden = !link;
-    if (!link) {
+    view.details.hidden = !link && !item.performance;
+    if (view.details.hidden) {
       expanded.delete(item.id);
       if (view.linkRow) view.linkRow.hidden = true;
       return;
@@ -331,7 +333,7 @@
     if (view.row.nextSibling !== view.linkRow) view.row.after(view.linkRow);
     view.linkRow.hidden = false;
     // Rebuild only when a value changed, so a text selection survives polling.
-    const fields = linkFields(link, item.timings);
+    const fields = linkFields(link || {}, item);
     const signature = JSON.stringify(fields);
     if (view.linkSignature === signature) return;
     view.linkSignature = signature;

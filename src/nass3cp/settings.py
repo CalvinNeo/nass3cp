@@ -9,25 +9,18 @@ from .errors import ConfigError
 
 
 STRATEGIES = ("predict", "fanout")
-# name -> (default, low). There is no upper bound here: a value that a layer below
-# cannot honour is clamped there and reported in the tunnel log. The defaults match
-# the service defaults, except rate_kib, which this client has always sent as 0 (no
-# pacing cap).
 NUMBERS = {
-    "fanout": (32, 1),
-    "pps": (200, 1),
-    "rate_kib": (0, 0),
-    "port_min": (1024, 1),
-    "port_max": (65535, 4),
-    # Preferred transport values for what this client sends. Both peers exchange their
-    # receive limits when a tunnel starts and the smaller value wins, so raising one
-    # side alone never sends packets the other side would drop.
-    "chunk": (1200, 500),
-    "window": (1024, 16),
-    "queue": (512, 64),
-    "credit": (0, 0),
+    "fanout": 32,
+    "pps": 200,
+    "rate_kib": 0,
+    "port_min": 1024,
+    "port_max": 65535,
+    "chunk": 1200,
+    "window": 1024,
+    "queue": 512,
+    "buffer_budget_mib": 128,
+    "credit": 0,
 }
-MIN_FIXED_CREDIT = 65536
 PORT_LIMIT = 65535
 SETTINGS_LIMIT = 64 * 1024
 
@@ -41,17 +34,14 @@ def settings_path() -> Path:
 
 
 def defaults() -> Dict[str, Any]:
-    values: Dict[str, Any] = {"strategy": "predict", "probes": []}
-    for name, (default, _low) in NUMBERS.items():
-        values[name] = default
-    return values
+    return {"strategy": "predict", "probes": [], **NUMBERS}
 
 
 def describe() -> Dict[str, Any]:
-    """Lower bounds and defaults for the settings dialog."""
+    """Strategies and defaults for the settings dialog."""
     return {
         "strategies": list(STRATEGIES),
-        "numbers": {name: {"default": default, "min": low} for name, (default, low) in NUMBERS.items()},
+        "numbers": {name: {"default": default} for name, default in NUMBERS.items()},
     }
 
 
@@ -77,14 +67,14 @@ def validate(body: Any) -> Dict[str, Any]:
     if strategy not in STRATEGIES:
         raise ConfigError("unknown nathole strategy")
     values["strategy"] = strategy
-    for name, (_default, low) in NUMBERS.items():
+    for name in NUMBERS:
         if name not in body:
             continue
         item = body[name]
-        if isinstance(item, bool) or not isinstance(item, int) or item < low:
-            raise ConfigError("%s must be a whole number of at least %d" % (name, low))
-        if name == "credit" and 0 < item < MIN_FIXED_CREDIT:
-            raise ConfigError("credit must be 0 (automatic) or at least %d" % MIN_FIXED_CREDIT)
+        if type(item) is not int or item < 0:
+            raise ConfigError("%s must be a nonnegative whole number" % name)
+        if not item and name not in ("rate_kib", "credit"):
+            raise ConfigError("%s must be positive" % name)
         values[name] = item
     for name in ("port_min", "port_max"):
         if values[name] > PORT_LIMIT:

@@ -91,6 +91,38 @@ class DisabledNatholeTests(unittest.TestCase):
             UploadManager(api).enqueue({"path": ".", "files": [], "transport": "nathole"})
         api.assert_not_called()
 
+    def test_nas_preferences_reach_imported_and_registered_peers_without_changing_defaults(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary)
+            filename = base / "config.json"
+            settings = {"enabled": True, "coordinator": {"host": "127.0.0.1"}, "keys_dir": "keys"}
+            raw = {"tls": {"enabled": False}, "auth": {"password": "test-password"},
+                   "allowed_roots": [str(base / "share")], "nathole": settings}
+
+            def load():
+                filename.write_text(json.dumps(raw), encoding="utf-8")
+                return load_server_config(str(filename)).nathole
+
+            server = ServerTunnels(load(), base / "state", "127.0.0.1:9443")
+            (server.peer_directory / ("a" * 32)).mkdir()
+            preferences = {"chunk": 1370, "window": 4096, "queue": 8, "credit": 32 << 20, "buffer_budget_mib": 256}
+            for peer in server._configuration()["peers"]:
+                self.assertTrue(preferences.keys().isdisjoint(peer))
+            settings.update(preferences)
+            server.config = load()
+            peers = server._configuration()["peers"]
+            self.assertEqual({peer["name"] for peer in peers}, {"imported", "a" * 32})
+            for peer in peers:
+                self.assertEqual({name: peer[name] for name in preferences}, preferences)
+                self.assertEqual(peer["rate_kib"], 0)
+            settings["credit"] = 0
+            server.config = load()
+            self.assertTrue(all("credit" not in peer for peer in server._configuration()["peers"]))
+            for name, invalid in (("chunk", 0), ("window", True), ("queue", 1.5), ("credit", -1), ("credit", False),
+                                  ("buffer_budget_mib", 0), ("buffer_budget_mib", True), ("buffer_budget_mib", 1.5)):
+                with self.subTest(name=name, invalid=invalid), patch.dict(settings, {name: invalid}), self.assertRaises(ConfigError):
+                    load()
+
     def test_untrusted_registration_is_rejected_before_creating_keys(self):
         api = ApiClient("http://nas.example:9443", "password")
         tunnel = ClientTunnel(api, {"server_id": "a" * 32, "coordinator": "127.0.0.1:40000"})
@@ -315,6 +347,81 @@ class LinkStatusTests(unittest.TestCase):
         self.assertTrue(fields.keys().isdisjoint(service.snapshot()["transport"]))
         service._observe(self.STATS)
         self.assertTrue(fields.keys().isdisjoint(service.snapshot()["transport"]))
+
+    def test_recovery_reports_are_optional_numeric_and_do_not_forward_arbitrary_log_fields(self):
+        service = ServiceProcess(PROGRAM, Path("unused.json"))
+        fields = {"sample_epoch": 17, "sample_no": 3, "sample_ms": 2010, "udp_rcvbuf": 4096,
+                  "cwnd_mean": 44.5, "cwnd_min": 4, "tail_timeouts": 2, "sack_timeouts": 1,
+                  "timeout_bursts": 2, "burst_packets": 5, "rx_settled": 200, "rx_missing": 3,
+                  "rx_reordered": 4, "duplicate_data": 7, "rx_open_gaps": 1, "loop_stalls": 2,
+                  "loop_lag_peak_ms": 26.5, "ack_wait_peak_ms": 125, "ack_send_peak_ms": 0.3,
+                  "slow_acks": 5, "backoffs": 2, "tx_data_pps": 400, "tx_data_mean_bytes": 1000,
+                  "rx_chunk": 1370, "rx_data_mean_bytes": 1300, "rx_payload_bps": 200000, "buffer_budget_mib": 256}
+        service._observe(self.STATS + " " + " ".join("%s=%s" % pair for pair in fields.items()) + " password=private")
+        report = service.snapshot()["transport"]
+        self.assertEqual({name: report[name] for name in fields}, fields)
+        self.assertNotIn("private", json.dumps(report, allow_nan=False))
+        service._observe(self.STATS + " sample_no=0 sample_epoch=17 sample_ms=70000 cwnd_min=500 cwnd_mean=nan "
+                         "tail_timeouts=0.5 ack_wait_peak_ms=inf udp_rcvbuf=0 rx_missing=2 rx_settled=1 "
+                         "tx_data_mean_bytes=1201 rx_data_mean_bytes=10 slow_acks=-2 buffer_budget_mib=0")
+        self.assertTrue((fields.keys() - {"rx_settled"}).isdisjoint(service.snapshot()["transport"]))
+        service._observe(self.STATS)
+        self.assertTrue(fields.keys().isdisjoint(service.snapshot()["transport"]))
+
+    def test_only_current_worker_and_new_reports_reach_the_active_observer(self):
+        tunnel = ClientTunnel(Mock(), {})
+        service = ServiceProcess(PROGRAM, Path("unused.json"))
+        service.pids["nas"] = 101
+        service.peers["nas"] = "127.0.0.1:5000"
+        service.on_transport = tunnel._observe_transfer
+        broken = Mock(side_effect=ValueError("invalid report"))
+        first = tunnel.watch_transfer(broken)
+        line = self.STATS + " worker_pid=101 sample_epoch=7 sample_ms=2000 sample_no="
+        service._observe(line + "1")
+        broken.assert_called_once()
+        observer = Mock()
+        unsubscribe = tunnel.watch_transfer(observer)
+        first()
+        service._observe(line + "1")
+        service._observe(line.replace("worker_pid=101", "worker_pid=99") + "2")
+        observer.assert_not_called()
+        with patch("nass3cp.nathole.time.monotonic", side_effect=[100.0, 100.125]):
+            service._observe(line + "2")
+            report = service.snapshot("nas")["transport"]
+        self.assertEqual(report["sample_age_ms"], 125)
+        observer.assert_called_once()
+        side, sample = observer.call_args.args
+        self.assertEqual((side, sample["sample_no"]), ("client", 2))
+        self.assertNotIn("sample_age_ms", sample)
+        self.assertNotIn("worker_pid", sample)
+        unsubscribe()
+        service._observe(line.replace("sample_epoch=7", "sample_epoch=9") + "1")
+        self.assertNotIn("sent_bps", service.snapshot()["transport"])
+        observer.assert_called_once()
+
+    def test_nas_poll_accounts_for_latency_and_discards_replies_from_previous_workers(self):
+        tunnel = ClientTunnel(Mock(), {})
+        tunnel.service = Mock()
+        tunnel.service.snapshot.return_value = {"endpoint": "127.0.0.1:5000"}
+        tunnel.service.worker_pids.return_value = {"nas": 11}
+        observer = Mock()
+        tunnel.watch_transfer(observer)
+        api = Mock(base_url="http://127.0.0.1:5000", password="test-password")
+        response = io.BytesIO(json.dumps({"transport": {"sample_age_ms": 100, "sample_no": 1}}).encode("utf-8"))
+        api.opener.open.return_value = response
+        tunnel.closed = Mock()
+        tunnel.closed.wait.side_effect = [False, True]
+        with patch.object(tunnel, "_tunnel_api", return_value=api), patch("nass3cp.nathole.time.monotonic",
+                                                                        side_effect=[5, 5.25, 5.25]):
+            tunnel._poll_nas()
+        observer.assert_called_once_with("nas", {"sample_age_ms": 350, "sample_no": 1})
+        tunnel.closed.wait.side_effect = [False, True]
+        tunnel.service.worker_pids.side_effect = [{"nas": 11}, {"nas": 12}, {"nas": 12}]
+        api.opener.open.return_value = io.BytesIO(b'{"transport":{"sample_age_ms":0,"sample_no":2}}')
+        with patch.object(tunnel, "_tunnel_api", return_value=api), patch.object(tunnel, "_start_poller"):
+            tunnel._poll_nas()
+            self.assertNotIn("nas", tunnel.link_status())
+        observer.assert_called_once()
 
     def test_fast_retries_and_stream_target_require_valid_totals_and_limits(self):
         service = ServiceProcess(PROGRAM, Path("unused.json"))
@@ -765,17 +872,18 @@ class NatholeIntegrationTests(unittest.TestCase):
         larger = rudp.ReliableUDP(("127.0.0.1", 1), "session", "0", "1", b"k" * 32, True, rate=0,
                                   chunk=rudp.MAX_CHUNK + 100, window=rudp.MAX_WINDOW, queue=rudp.QUEUE * 2,
                                   credit=rudp.MAX_CREDIT + 1)
-        self.assertEqual((larger.rx_chunk, larger.rx_window), (rudp.MAX_CHUNK, rudp.MAX_WINDOW))
+        capacity = min(rudp.MAX_WINDOW, (rudp.DEFAULT_BUFFER_BUDGET_MIB << 20) // rudp.MAX_CHUNK)
+        self.assertEqual((larger.rx_chunk, larger.rx_window), (rudp.MAX_CHUNK, capacity))
         self.assertEqual((larger.tx_chunk, larger.tx_window), (rudp.CHUNK, rudp.WINDOW))
         self.assertEqual((larger.rx_credit, larger.tx_credit), (rudp.MAX_CREDIT, rudp.CREDIT_LIMIT))
         self.assertEqual(larger.buffer, rudp.QUEUE * 2)
         self.assertEqual(larger._advertisement(),
                          ((rudp.MAX_CREDIT >> 10) << 48) | (rudp.HELLO_TAG << 32)
-                         | (rudp.MAX_CHUNK << 16) | rudp.MAX_WINDOW)
+                         | (rudp.MAX_CHUNK << 16) | capacity)
         larger._learn_peer(((rudp.MAX_CREDIT >> 10) << 48) | (rudp.HELLO_TAG << 32)
                            | (rudp.MAX_CHUNK << 16) | rudp.MAX_WINDOW)
         self.assertEqual((larger.tx_chunk, larger.tx_window, larger.tx_credit),
-                         (rudp.MAX_CHUNK, rudp.MAX_WINDOW, rudp.MAX_CREDIT))
+                         (rudp.MAX_CHUNK, capacity, rudp.MAX_CREDIT))
         # The smaller advertised limit wins in each direction.
         larger._learn_peer((512 << 48) | (rudp.HELLO_TAG << 32) | (1000 << 16) | 64)
         self.assertEqual((larger.tx_chunk, larger.tx_window, larger.tx_credit), (1000, 64, 512 * 1024))
@@ -798,7 +906,8 @@ class NatholeIntegrationTests(unittest.TestCase):
         self.assertEqual((transport["cwnd"], transport["inflight"]), (4.0, 0))
         self.assertEqual((transport["window"], transport["chunk"]), (rudp.WINDOW, rudp.CHUNK))
         self.assertEqual((transport["active_window"], transport["ssthresh"]), (rudp.WINDOW, rudp.WINDOW))
-        self.assertEqual(transport["rx_window"], rudp.MAX_WINDOW)
+        self.assertEqual(transport["rx_window"], rudp.DEFAULT_WINDOW)
+        self.assertEqual(transport["buffer_budget_mib"], 128)
         self.assertEqual(transport["delivery_bps"], 0)
         self.assertEqual((transport["inflight_bytes"], transport["max_inflight_bytes"]),
                          (0, rudp.WINDOW * rudp.CHUNK))

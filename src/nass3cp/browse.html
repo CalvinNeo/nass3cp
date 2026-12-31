@@ -168,12 +168,12 @@
       </div>
       <form id="settings-form" class="settings-form">
         <section id="settings-panel-nathole" role="tabpanel" aria-labelledby="settings-tab-nathole">
-          <p class="note">Tunnel options for the next hole. Existing tunnels keep their current values.</p>
+          <p class="note">Enter positive whole numbers unless 0 is shown as an option. Punching only: the bundled worker uses at most 512 sockets and 2,000 probes/s in total. The round budget can further reduce fanout.</p>
           <label for="settings-strategy">Strategy</label>
           <select id="settings-strategy" name="strategy"></select>
           <label for="settings-fanout">Fanout</label>
           <input id="settings-fanout" name="fanout" type="number" inputmode="numeric">
-          <label for="settings-pps">Packets per second</label>
+          <label for="settings-pps">Punching probes per second</label>
           <input id="settings-pps" name="pps" type="number" inputmode="numeric">
           <label for="settings-rate_kib">Rate cap in KiB/s (0 disables the cap)</label>
           <input id="settings-rate_kib" name="rate_kib" type="number" inputmode="numeric">
@@ -181,14 +181,17 @@
           <input id="settings-port_min" name="port_min" type="number" inputmode="numeric">
           <label for="settings-port_max">Port range end</label>
           <input id="settings-port_max" name="port_max" type="number" inputmode="numeric">
-          <p class="note">The window is a ceiling, not a target. The sender starts small and adapts to delivery rate and round-trip time. The peer's receive limits can lower the packet size and window. Saved limits still apply to new tunnels.</p>
-          <label for="settings-chunk">Packet size in bytes</label>
+          <p class="note">Peer limits, packet framing and the local payload budget can reduce these sizes. Large datagrams may fragment or be dropped. Check Details for effective values.</p>
+          <label for="settings-chunk">DATA payload in bytes</label>
           <input id="settings-chunk" name="chunk" type="number" inputmode="numeric">
           <label for="settings-window">Maximum packets in flight</label>
           <input id="settings-window" name="window" type="number" inputmode="numeric">
           <label for="settings-queue">Buffer size in packets</label>
           <input id="settings-queue" name="queue" type="number" inputmode="numeric">
-          <label for="settings-credit">Stream credit in bytes (0 = automatic, fixed minimum 65536)</label>
+          <label for="settings-buffer_budget_mib">Payload budget per queue or window in MiB</label>
+          <input id="settings-buffer_budget_mib" name="buffer_budget_mib" type="number" inputmode="numeric">
+          <p class="note">Default: 128 MiB each. This is not a total memory limit. A small budget may also reduce DATA size to fit the 256-packet compatibility window.</p>
+          <label for="settings-credit">Stream credit in bytes (0 = automatic)</label>
           <input id="settings-credit" name="credit" type="number" inputmode="numeric">
           <label for="settings-probes">Probes (three IPv4:port endpoints, comma separated)</label>
           <input id="settings-probes" name="probes" type="text" placeholder="203.0.113.1:40000, 203.0.113.2:40001, 203.0.113.3:40002">

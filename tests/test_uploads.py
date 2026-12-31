@@ -285,6 +285,7 @@ class UploadTests(unittest.TestCase):
             def upload(self, source, path, mtime_ns, progress, cancel, on_resume_key=None):
                 size = Path(source).stat().st_size
                 progress("waiting for nathole", 0, 0)
+                progress("nathole payload", 0, size)
                 progress("upload via nathole", size, size)
 
             def link_status(self):
@@ -302,11 +303,14 @@ class UploadTests(unittest.TestCase):
         item = self.wait_for(manager, identifier, "complete")
         self.assertEqual(item["transport"], "nathole")
         self.assertEqual(item["link"], link)
+        self.assertEqual(item["performance"]["bytes"], 8)
+        self.assertTrue(item["performance"]["finished"])
         s3 = self.enqueue(manager, "s3.bin", 1)
         manager.receive(s3, io.BytesIO(b"x"), 1)
         s3_item = self.wait_for(manager, s3, "complete")
         self.assertNotIn("link", s3_item)
         self.assertNotIn("timings", s3_item)
+        self.assertNotIn("performance", s3_item)
         broken = UploadManager(self.factory, direct_transfers=BrokenDirect(), transports=("s3", "nathole"))
         self.managers.append(broken)
         identifier = broken.enqueue({"path": "/share", "transport": "nathole", "files": [
@@ -317,6 +321,8 @@ class UploadTests(unittest.TestCase):
     def test_nathole_upload_timings_reset_when_a_staged_upload_is_retried(self):
         class TimedDirect:
             def upload(self, source, path, mtime_ns, progress, cancel, on_resume_key=None):
+                progress("nathole payload", 1, 4)
+                progress("upload via nathole", 3, 4)
                 raise Nass3cpError("interrupted")
 
         direct = TimedDirect()
@@ -326,7 +332,10 @@ class UploadTests(unittest.TestCase):
         manager.receive(identifier, io.BytesIO(b"data"), 4)
         failed = self.wait_for(manager, identifier, "failed")
         self.assertEqual(set(failed["timings"]), {"queue_ms", "path_check_ms", "stage_ms"})
-        self.assertNotIn("timings", manager.resume(identifier)["items"][0])
+        self.assertEqual(failed["performance"]["bytes"], 2)
+        resumed = manager.resume(identifier)["items"][0]
+        self.assertNotIn("timings", resumed)
+        self.assertNotIn("performance", resumed)
         with patch.object(direct, "upload", return_value={"put_ms": 10, "nas_sync_ms": 0}):
             manager.receive(identifier, io.BytesIO(b"data"), 4)
             complete = self.wait_for(manager, identifier, "complete")

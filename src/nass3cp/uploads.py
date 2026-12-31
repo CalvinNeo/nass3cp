@@ -16,6 +16,7 @@ from .browserstate import RateTracker, remove_resume_directory, resume_directory
 from .client import ApiClient, download, list_remote_page, upload
 from .direct import resume_key, with_link_snapshot
 from .errors import Nass3cpError, ProtocolError, UploadCancelled
+from .transferstats import TransferStats
 
 
 MAX_FILES = 1000
@@ -56,6 +57,7 @@ class _Item:
         self.discarding = False
         self.timings: Dict[str, int] = {}
         self.rate = RateTracker()
+        self.performance = TransferStats(upload=True) if transport == "nathole" else None
 
 
 class _TrackedApi:
@@ -113,6 +115,9 @@ class UploadManager:
                     value["stored"] = item.state_key is not None
                     if item.timings:
                         value["timings"] = dict(item.timings)
+                    performance = item.performance.snapshot()
+                    if performance is not None:
+                        value["performance"] = performance
                 items.append(value)
             busy = {transport: item is not None for transport, item in self._active.items()}
             state = {"items": items, "concurrency": 1, "busy": any(busy.values()),
@@ -318,8 +323,9 @@ class UploadManager:
                                 previous.state_key = None
                         item.state_key = key
 
-                timings = self.direct_transfers.upload(source, item.path, item.mtime_ms * 1_000_000,
-                                                       progress, item.cancelled, on_resume_key=remember_key)
+                with item.performance.track(self.direct_transfers, progress) as measured:
+                    timings = self.direct_transfers.upload(source, item.path, item.mtime_ms * 1_000_000,
+                                                           measured, item.cancelled, on_resume_key=remember_key)
                 if timings:
                     with self._condition:
                         item.timings.update(timings)
@@ -406,6 +412,8 @@ class UploadManager:
             item.created = time.monotonic()
             item.started = item.finished = None
             item.timings.clear()
+            if item.transport == "nathole":
+                item.performance = TransferStats(upload=True)
             item.cancelled = threading.Event()
             item.transfer_id = None
             item.abort_started = False

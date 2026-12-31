@@ -15,6 +15,7 @@ from .browserstate import RateTracker, remove_resume_directory, resume_directory
 from .client import ApiClient, download
 from .direct import with_link_snapshot
 from .errors import DownloadCancelled, Nass3cpError, ProtocolError
+from .transferstats import TransferStats
 
 
 MAX_FILES = 1000
@@ -65,6 +66,7 @@ class _Item:
         self.abort_started = False
         self.timings: Dict[str, int] = {}
         self.rate = RateTracker()
+        self.performance = TransferStats() if transport == "nathole" else None
 
 
 class _TrackedApi:
@@ -124,6 +126,10 @@ class DownloadManager:
         }
         if item.transport == "nathole" and item.timings:
             value["timings"] = dict(item.timings)
+        if item.performance is not None:
+            performance = item.performance.snapshot()
+            if performance is not None:
+                value["performance"] = performance
         return value
 
     def state(self, shared_link: bool = False) -> Dict[str, Any]:
@@ -226,7 +232,8 @@ class DownloadManager:
 
             try:
                 if item.transport == "nathole":
-                    timings = self.direct_transfers.download(item.path, str(target), progress, item.cancelled)
+                    with item.performance.track(self.direct_transfers, progress) as measured:
+                        timings = self.direct_transfers.download(item.path, str(target), measured, item.cancelled)
                     if timings:
                         with self._condition:
                             item.timings.update(timings)
@@ -314,6 +321,8 @@ class DownloadManager:
             item.started = item.finished = None
             item.ready_at = item.sending_started = None
             item.timings.clear()
+            if item.transport == "nathole":
+                item.performance = TransferStats()
             item.artifact = None
             item.streaming = False
             item.transfer_id = None

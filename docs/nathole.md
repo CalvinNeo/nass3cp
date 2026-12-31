@@ -100,6 +100,70 @@ count. A duplicate that passes authentication counts as a check, not a failure.
 The failure rate is not a loss estimate. A zero rate is not a reason to disable
 authentication: TLS protects the byte stream, not the UDP control packets.
 
+The separate **sampled HMAC failures** rows use counter differences during the
+file, not the lifetime totals. They require two reports from the same worker.
+
+## Transport settings
+
+**Settings** changes the client preferences for the next tunnel, not the current
+one. The NAS accepts the same optional transport fields inside `nathole`.
+For example, to request a 1,370-byte DATA payload for downloads, set `chunk` on
+the NAS and allow at least 1,370 in the client's **DATA payload in bytes** field:
+
+```json
+{
+  "nathole": {
+    "enabled": true,
+    "coordinator": {"host": "203.0.113.10", "port": 40000},
+    "chunk": 1370,
+    "window": 1024,
+    "queue": 512,
+    "buffer_budget_mib": 128,
+    "credit": 0
+  }
+}
+```
+
+Merge this example into the existing NAS configuration and keep your actual
+coordinator. Restart the NAS service after changing it. Leaving the tuning fields
+out keeps the worker defaults. Preferences are positive integers, except that
+`credit: 0` means automatic and client `rate_kib: 0` disables pacing. The browser
+requires exactly representable integers. Ports must be 1–65,535 with at least
+four ports in the range. Optional probes must be three distinct IPv4 endpoints.
+
+| Preference | Default | Effective constraints in the bundled worker |
+|---|---:|---|
+| `chunk` | 1,200 B | At most 65,422 B after the IPv4, UDP, transport and authentication headers. This is a framing limit, **not** a path MTU recommendation. |
+| `window` | 1,024 packets | At most 65,535 packets in HELLO, also subject to the buffer budget. |
+| `queue` | 512 packets | Local queue, not negotiated. If the NAS sets only `window`, the worker defaults to at least that receive window or 512, whichever is larger. |
+| `buffer_budget_mib` | 128 MiB | Local payload budget per queue or window. Use a positive integer; `0` does not disable the guard. |
+| `credit` | automatic | The HELLO receive allowance fits 65,535 KiB. A fixed send preference is in bytes. |
+
+Set **Payload budget per queue or window in MiB** on the client and
+`buffer_budget_mib` on the NAS independently. For example, `256` allows up to
+256 MiB of payload **each** for the local send queue, receive queue, in-flight
+window and reorder window. This does not preallocate memory, increase the
+requested packet counts or cap total process memory. The **payload budget**
+rows in **Details** show the worker settings separately from the OS UDP buffers.
+
+The packet count for each buffer is at most `floor(budget in bytes / local
+receive chunk size)`, including when using default queue and window sizes.
+If necessary, the worker first reduces the chunk so 256 packets fit. For
+example, with a 1 MiB budget the largest DATA payload is 4,096 bytes.
+The receive limits never go below 1,200 bytes, 256 packets and 1 MiB of credit
+for legacy peers. Each sender takes the smaller of its preference and the peer's
+advertised allowance. A legacy worker may ignore an advertisement beyond its
+own supported range. Check **Details** for effective settings in each direction.
+For IPv4 without options, allow 113 bytes above the DATA payload. A larger
+datagram may fragment or be dropped; there is no path MTU discovery or automatic
+size fallback. Tiny chunks or fixed credit can also severely reduce throughput.
+
+`fanout` and `pps` control **hole punching only**, not file throughput. The
+bundled service restricts each worker to 512 candidate sockets and 2,000
+initiated probes/s across those sockets. Each round must fit a PUNCH and three
+verification PINGs; the remaining budget can reduce fanout. The service logs
+reductions. OS socket and buffer limits still apply.
+
 ## Adaptive send windows
 
 **Maximum packets in flight** in the nathole settings applies to new tunnels.
@@ -147,8 +211,8 @@ setting `0` (the default) asks the worker to negotiate an automatic ceiling.
 The target is two active windows of payload rounded up to KiB, with a 1 MiB
 floor unless the negotiated ceiling is lower. At 1,024 packets of 1,200 bytes,
 two updated peers can use up to 2,400 KiB. A peer without a credit advertisement
-is assumed to accept only 1 MiB. Saved fixed preferences (65,536–16,777,216
-bytes) still apply and can be lowered by the peer. Change a saved `1048576`
+is assumed to accept only 1 MiB. Saved positive fixed preferences still apply
+and can be lowered by the peer. Change a saved `1048576`
 to `0` to enable automatic sizing on the next connection.
 
 The sender reserves up to 1 MiB per stream. Up to 16 streams share **one**
@@ -165,22 +229,46 @@ new scheduling and bounded I/O batches. No protocol or configuration change is
 required. Each accepted DATA packet is still authenticated and acknowledged
 immediately.
 
-Use **Copy** during steady transfer and again after completion. The tunnel rows
-describe the **latest interval on a shared connection**, not the selected file.
-Look at the client as the sender for uploads and the NAS for downloads. Each
-worker reports roughly every two seconds; the NAS snapshot is fetched separately
-so the two intervals need not coincide. Missing measurements from older versions
-are omitted. A short transfer may finish between samples.
+**Details → Copy** includes two different scopes. The **File** rows stay with
+the queue entry even after the live connection goes idle or disappears. The
+**Live tunnel** rows show recent rates and cumulative counters for a shared
+connection. Check the client as the sender for uploads and the NAS for downloads.
+Missing measurements from older versions are omitted rather than treated as zero.
+
+- **File average** counts progress bytes divided by elapsed time for the download
+  body or upload PUT attempt, in MiB/s and decimal Mbps. The upload reader
+  counts bytes handed to HTTP, not a guarantee of receipt on a failed PUT.
+  Previously stored bytes are excluded. Automatic restart from zero after a
+  resume mismatch starts a new measurement, unlike the total PUT timing.
+- **File peak** is the highest progress rate over completed buckets of at least
+  one second. It is not a wire rate. Short files may have no peak.
+- Workers sample approximately every 50 ms and report about every two seconds.
+  File CPU averages are weighted by complete report durations and congestion
+  window averages by sample counts. The displayed interval count and duration
+  describe coverage, not total file time. **No full interval captured** is
+  normal for a short transfer or older worker.
+- **Peak TX/RX** uses each worker's own busiest complete payload interval. CPU,
+  DATA/s, mean bytes per DATA, smoothed RTT and sender constraints on those rows
+  come from that same report. The NAS is polled separately; the two workers'
+  peaks are not necessarily simultaneous. Tunnel payload includes TLS, framing
+  and concurrent control traffic, not just file content.
+- **Sampled retries**, HMAC and recovery counters are differences between reports
+  observed during the file. They can span skipped intervals, but exclude traffic
+  before the first and after the last observed report. They are not exact
+  per-file totals. Retrying a queue entry resets all its measurements.
 
 The local browser polls `GET /api/uploads?link=shared` and
 `GET /api/downloads?link=shared` for a single top-level `link` per queue, shared
 only by nathole rows. Without the query parameter the API keeps returning a
-`link` on each nathole item. File `timings` always stay on individual items.
+`link` on each nathole item. File `timings` and `performance` stay on individual
+items. No separate per-file polling request is needed.
 
 - **Tunnel CPU** measures the worker process, not the whole host. 100% is one
   logical core. **UDP packets/s** counts outgoing packets and incoming packets
   checked by HMAC, including control traffic. High packet rates, a persistently
   full outgoing queue and a saturated core suggest per-packet processing costs.
+  **New DATA** excludes retries. **Delivered DATA** counts in-order delivery
+  to the receive queue, including packets released after a gap closes.
 - **Send samples** classify the next DATA packet roughly every 50 ms after UDP
   authentication. The first matching state wins: queue empty, peer paused,
   negotiated window full, adaptive window full, congestion window full,
@@ -197,18 +285,34 @@ only by nathole rows. Without the query parameter the API keeps returning a
   It can overlap any state. An already full UDP queue
   means that more credit alone may not improve throughput. A paused peer
   indicates receive-side backpressure rather than packet loss.
-- **Reorder buffer** counts packets that arrived out of order and wait for a
-  missing one. A nonzero value during a transfer means a lost packet holds back
-  delivery until it is retransmitted.
+- **Timeout patterns** count the last sent sequence with an empty send queue
+  (tail), runs of adjacent sequences retried in the same timer pass, and
+  timeouts with a later selective ACK. Categories can overlap. A tail timeout
+  does not distinguish missing DATA from a delayed or missing final ACK.
+- **ACK timing** shows the longest send-to-confirmation wait for original,
+  unpaused DATA and how many reached 75% of their original timeout. This includes
+  the network round trip. Local ACK preparation measures post-authentication
+  processing up to the send call, not kernel scheduling or network delivery.
+- **Event loop** shows peak excess delay beyond the 50 ms sampling period and a
+  count of delays of at least 25 ms. Compare both peers; OS scheduling, CPU
+  contention and blocked callbacks can all cause delays.
+- **UDP gaps** counts missing authenticated packet numbers that have aged out
+  of the 1,024-number replay window, divided by all numbers aged out. This
+  includes control packets. Gaps can settle after the file that opened them.
+  **UDP arrivals** distinguishes open gaps, late arrivals inside the window and
+  repeated DATA sequences with new packet numbers. Network loss, local socket
+  drops, authentication failures and extreme reordering can all leave gaps.
+  **UDP receive buffer** is the OS-reported `SO_RCVBUF`, not a drop count.
+- **Reorder buffer** counts DATA waiting on a gap or receive-queue space.
+  A nonzero value alone does not establish loss.
 - **RTT variation** is the smoothed deviation behind the retransmit timeout.
 - **Retransmissions in interval** counts retransmissions since the previous
-  sample. **Recent loss** divides the same count by the data packets of that
-  interval and is omitted when the interval sent none.
+  sample. **Recent retry ratio** divides that count by all DATA sends including
+  retries in that interval and is omitted when the interval sent none.
 - **Implied in flight** is `rate × smoothed RTT ÷ packet size` for the sending
-  and receiving direction. Compare it with the congestion window: a value at the
-  window floor means the sender is window-limited, a much smaller value means it
-  had less data queued. The smoothed RTT only updates while that side sends
-  data, so a side that only receives can show a stale RTT.
+  and receiving direction. It estimates full-size packets, not actual packets
+  outstanding. Compare the sender's rate and send samples with the active and
+  congestion windows. A receive-only side can show a stale RTT.
 - **NAS link poll** reports whether the NAS answered the link request and how the
   last attempt ended, without forwarding its text. **NAS transport stats**
   appears when the NAS answered but its worker reports no transport samples.

@@ -9,6 +9,103 @@ const formatHmacFailures = transport => {
   return failures + " / " + checks + " (" + percent + ")";
 };
 
+const formatPayloadRate = value => (value / 1048576).toFixed(2) + " MiB/s (" +
+  (value * 8 / 1000000).toFixed(2) + " Mbps)";
+
+const formatRatio = (count, total) => {
+  const percent = 100 * count / total;
+  return percent > 0 && percent < 0.01 ? "<0.01%" : percent.toFixed(2) + "%";
+};
+
+const sendLimits = transport => {
+  const states = [["cwnd", "congestion window"], ["window", "negotiated window"],
+    ["bdp", "adaptive window"], ["rate", "pacing"],
+    ["paused", "peer paused"], ["empty", "queue empty"], ["ready", "ready to send"]];
+  return states.map(([key, label]) => [transport["send_" + key + "_pct"], label])
+    .filter(([value]) => Number.isFinite(value) && value > 0)
+    .sort(([left], [right]) => right - left)
+    .map(([value, label]) => label + " " + value.toFixed(1) + "%").join(" · ");
+};
+
+const addRecoverySignals = (add, side, report) => {
+  const group = (label, entries) => {
+    const parts = entries.filter(([key]) => Number.isFinite(report[key]))
+      .map(([key, name, unit]) => name + " " + report[key] + (unit || ""));
+    if (parts.length) add(side + " " + label, parts.join(" · "));
+  };
+  group("timeout patterns", [["tail_timeouts", "tail"], ["timeout_bursts", "consecutive runs"],
+    ["burst_packets", "packets in runs"], ["sack_timeouts", "later SACK seen"]]);
+  group("ACK timing", [["ack_wait_peak_ms", "max wait", " ms"], ["ack_send_peak_ms", "max local prep", " ms"],
+    ["slow_acks", "wait ≥75% of timeout"]]);
+  group("event loop", [["loop_lag_peak_ms", "max lag", " ms"], ["loop_stalls", "lags ≥25 ms"]]);
+  if (Number.isSafeInteger(report.rx_missing) && Number.isSafeInteger(report.rx_settled) &&
+      report.rx_settled > 0 && report.rx_missing <= report.rx_settled) {
+    add(side + " UDP gaps", report.rx_missing + " / " + report.rx_settled + " aged out (" +
+      formatRatio(report.rx_missing, report.rx_settled) + ") · not proof of network loss");
+  }
+  group("UDP arrivals", [["rx_open_gaps", report.intervals ? "max open gaps" : "open gaps"], ["rx_reordered", "late packets"],
+    ["duplicate_data", "duplicate DATA"]]);
+};
+
+const addBufferDetails = (add, side, report) => {
+  if (Number.isSafeInteger(report.buffer_budget_mib) && report.buffer_budget_mib > 0) {
+    add(side + " payload budget", report.buffer_budget_mib.toLocaleString() + " MiB per queue or window");
+  }
+  if (Number.isSafeInteger(report.udp_rcvbuf)) {
+    add(side + " UDP receive buffer", report.udp_rcvbuf.toLocaleString() + " B (SO_RCVBUF)");
+  }
+};
+
+const addFilePerformance = (add, item, upload) => {
+  const stats = item.performance;
+  if (!stats) return;
+  const amount = stats.bytes.toLocaleString() + " B" + (Number.isSafeInteger(item.size) && item.size !== stats.bytes ?
+    " of " + item.size.toLocaleString() + " B" : "");
+  add(upload ? "File payload · PUT" : "File payload · body", amount + " in " + stats.elapsed_ms + " ms" +
+    (stats.finished ? "" : " · in progress"));
+  if (Number.isFinite(stats.average_bps)) add("File average", formatPayloadRate(stats.average_bps));
+  if (Number.isFinite(stats.peak_bps)) add("File peak (≥1 s)", formatPayloadRate(stats.peak_bps));
+  for (const [side, worker] of [["Client", stats.client], ["NAS", stats.nas]]) {
+    if (!worker) continue;
+    const label = side + " · file";
+    add(label + " samples", worker.intervals ? worker.intervals + " intervals · " + worker.sampled_ms + " ms" :
+      "No full interval captured");
+    if (Number.isFinite(worker.cpu_mean)) {
+      add(label + " CPU", worker.cpu_mean.toFixed(1) + "% average · " + worker.cpu_peak.toFixed(1) + "% peak of one core");
+    }
+    const peak = worker.busiest;
+    if (peak) {
+      const sending = (side === "Client") === upload;
+      const direction = sending ? "tx" : "rx";
+      const parts = [formatPayloadRate(worker.busiest_bps)];
+      if (Number.isFinite(peak.worker_cpu_percent)) parts.push(peak.worker_cpu_percent.toFixed(1) + "% CPU");
+      if (Number.isFinite(peak[direction + "_data_pps"])) parts.push(peak[direction + "_data_pps"] + " DATA/s");
+      if (Number.isFinite(peak[direction + "_data_mean_bytes"])) parts.push(peak[direction + "_data_mean_bytes"] + " B/DATA");
+      if (Number.isFinite(peak.srtt_ms)) parts.push(peak.srtt_ms + " ms smoothed RTT");
+      add(label + (sending ? " peak TX" : " peak RX"), parts.join(" · "));
+      if (sending) {
+        add(label + " at peak TX", sendLimits(peak));
+        if (Number.isFinite(peak.stream_credit_pct)) {
+          add(label + " zero credit at peak TX", peak.stream_credit_pct.toFixed(1) + "% of samples");
+        }
+      }
+    }
+    if (Number.isFinite(worker.cwnd_mean)) {
+      add(label + " cwnd", worker.cwnd_mean + " average · " + worker.cwnd_min + " minimum (packets)");
+    }
+    const retries = [["timeout_retransmissions", "timeouts"], ["fast_retransmissions", "fast"], ["backoffs", "backoffs"]]
+      .filter(([key]) => Number.isSafeInteger(worker[key])).map(([key, name]) => worker[key] + " " + name);
+    if (Number.isSafeInteger(worker.retransmissions) && worker.data_packets > 0 && worker.retransmissions <= worker.data_packets) {
+      retries.unshift(worker.retransmissions + " / " + worker.data_packets + " DATA (" +
+        formatRatio(worker.retransmissions, worker.data_packets) + ")");
+    }
+    if (retries.length) add(label + " sampled retries", retries.join(" · ") + " over " + worker.counter_intervals + " intervals");
+    add(label + " sampled HMAC failures", formatHmacFailures(worker));
+    addBufferDetails(add, label, worker);
+    addRecoverySignals(add, label, worker);
+  }
+};
+
 const addFileTimings = (add, timings) => {
   if (!timings || typeof timings !== "object") return;
   const group = (title, fields) => {
@@ -34,6 +131,15 @@ const addTunnelDiagnostics = (add, side, transport) => {
   if (Number.isFinite(transport.tx_pps) && Number.isFinite(transport.rx_pps)) {
     add(side + " UDP packets/s", transport.tx_pps + " sent · " + transport.rx_pps + " checked");
   }
+  addBufferDetails(add, side, transport);
+  for (const direction of ["tx", "rx"]) {
+    const pps = transport[direction + "_data_pps"], size = transport[direction + "_data_mean_bytes"];
+    if (Number.isFinite(pps) && Number.isFinite(size)) {
+      add(side + (direction === "tx" ? " new DATA" : " delivered DATA"), pps + " packets/s · " + size + " B/packet");
+    }
+  }
+  addRecoverySignals(add, side, transport);
+  if (Number.isSafeInteger(transport.backoffs)) add(side + " congestion backoffs", String(transport.backoffs));
   if (Number.isSafeInteger(transport.active_window) && Number.isSafeInteger(transport.window)) {
     add(side + " adaptive window", transport.active_window + " packets · negotiated max " + transport.window);
   }
@@ -54,14 +160,7 @@ const addTunnelDiagnostics = (add, side, transport) => {
     add(side + " base RTT", transport.base_rtt_ms.toFixed(2) + " ms");
   }
   if (transport.send_samples > 0) {
-    const states = [["cwnd", "congestion window"], ["window", "negotiated window"],
-      ["bdp", "adaptive window"], ["rate", "pacing"],
-      ["paused", "peer paused"], ["empty", "queue empty"], ["ready", "ready to send"]];
-    const parts = states.map(([key, label]) => [transport["send_" + key + "_pct"], label])
-      .filter(([value]) => Number.isFinite(value) && value > 0)
-      .sort(([left], [right]) => right - left)
-      .map(([value, label]) => label + " " + value.toFixed(1) + "%");
-    add(side + " send samples (" + transport.send_samples + ")", parts.join(" · "));
+    add(side + " send samples (" + transport.send_samples + ")", sendLimits(transport));
     if (Number.isFinite(transport.stream_credit_pct)) {
       add(side + " zero stream credit", transport.stream_credit_pct.toFixed(1) + "% of samples");
     }

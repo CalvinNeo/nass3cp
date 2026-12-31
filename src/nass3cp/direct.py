@@ -398,6 +398,10 @@ class DirectTransfers:
         getter = getattr(self.tunnel, "link_status", None)
         return getter() if callable(getter) else None
 
+    def watch_transfer(self, observer):
+        watch = getattr(self.tunnel, "watch_transfer", None)
+        return watch(observer) if callable(watch) else None
+
     @contextmanager
     def _connection(self, cancel, cancelled, progress):
         progress("waiting for nathole", 0, 0)
@@ -449,6 +453,7 @@ class DirectTransfers:
                     raise Nass3cpError("not enough local space for this download")
                 digest, received = hashlib.sha256(), 0
                 created = False
+                progress("nathole payload", 0, size)
                 body_started = time.monotonic()
                 write_seconds = 0.0
                 try:
@@ -576,6 +581,7 @@ class DirectTransfers:
                 started = time.monotonic()
                 for attempt in range(2):
                     handle.seek(offset)
+                    progress("nathole payload", offset, size)
 
                     class Reader:
                         def __init__(self, start):

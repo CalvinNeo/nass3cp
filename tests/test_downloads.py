@@ -252,6 +252,7 @@ class DownloadTests(unittest.TestCase):
         class FakeDirect:
             def download(self, path, destination, progress, cancel):
                 payload = b"nathole"
+                progress("nathole payload", 0, len(payload))
                 Path(destination).write_bytes(payload)
                 progress("download via nathole", len(payload), len(payload))
                 progress("verify download", len(payload), len(payload))
@@ -268,20 +269,28 @@ class DownloadTests(unittest.TestCase):
         item = self.item_with_status(manager, 0, "ready")
         self.assertEqual(item["transport"], "nathole")
         self.assertEqual(item["link"], link)
+        self.assertEqual(item["performance"]["bytes"], len(b"nathole"))
+        self.assertTrue(item["performance"]["finished"])
         self.assertEqual(self.save(manager, item), b"nathole")
+        self.assertEqual(manager.state()["items"][0]["performance"], item["performance"])
         manager.enqueue({"paths": ["/share/报告.txt"]})
         s3_item = self.item_with_status(manager, 1, "ready")
         self.assertNotIn("link", s3_item)
         self.assertNotIn("timings", s3_item)
+        self.assertNotIn("performance", s3_item)
         self.save(manager, s3_item)
         broken = self.manager(direct_transfers=BrokenDirect(), transports=("s3", "nathole"))
         broken.enqueue({"paths": ["/share/empty.txt"], "transport": "nathole"})
-        self.assertNotIn("link", self.item_with_status(broken, 0, "ready"))
+        offline = self.item_with_status(broken, 0, "ready")
+        self.assertNotIn("link", offline)
+        self.assertIn("performance", offline)
 
     def test_nathole_file_timings_reset_on_resume_and_measure_only_successful_delivery(self):
         class TimedDirect:
             def download(self, path, destination, progress, cancel):
+                progress("nathole payload", 0, 4)
                 Path(destination).write_bytes(b"data")
+                progress("download via nathole", 4, 4)
                 return {"body_ms": 37, "cache_write_hash_ms": 0}
 
         manager = self.manager(direct_transfers=TimedDirect(), transports=("nathole",))
@@ -291,7 +300,9 @@ class DownloadTests(unittest.TestCase):
         self.assertEqual(first["timings"]["cache_write_hash_ms"], 0)
         manager.cancel(first["id"])
         self.item_with_status(manager, 0, "cancelled")
-        self.assertNotIn("timings", manager.resume(first["id"])["items"][0])
+        resumed = manager.resume(first["id"])["items"][0]
+        self.assertNotIn("timings", resumed)
+        self.assertNotIn("performance", resumed)
         retry = self.item_with_status(manager, 0, "ready")
         item, handle = manager.open_file(retry["id"])
         handle.close()

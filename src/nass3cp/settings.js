@@ -9,7 +9,7 @@
   const strategy = document.getElementById("settings-strategy");
   const probes = document.getElementById("settings-probes");
   const numbers = ["fanout", "pps", "rate_kib", "port_min", "port_max", "chunk", "window", "queue",
-    "credit"];
+    "buffer_budget_mib", "credit"];
 
   function show(message) {
     problem.textContent = message;
@@ -45,8 +45,6 @@
     if (values.strategy) strategy.value = values.strategy;
     for (const name of numbers) {
       const input = document.getElementById("settings-" + name);
-      const range = describe.numbers[name] || {};
-      if (range.min !== undefined) input.min = String(range.min);
       if (values[name] !== undefined) input.value = String(values[name]);
     }
     probes.value = (values.probes || []).join(", ");
@@ -71,8 +69,8 @@
     for (const name of numbers) {
       const raw = document.getElementById("settings-" + name).value.trim();
       const value = Number(raw);
-      if (raw === "" || !Number.isInteger(value)) {
-        show("Every numeric field needs a whole number.");
+      if (raw === "" || !Number.isSafeInteger(value)) {
+        show("Enter whole numbers that the browser can represent exactly.");
         return;
       }
       body[name] = value;
