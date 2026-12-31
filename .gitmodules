@@ -1,3 +1,6 @@
 [submodule "third_party/nathole"]
 	path = third_party/nathole
 	url = https://github.com/CalvinNeo/nathole.git
+[submodule "third_party/naswebrtc"]
+	path = third_party/naswebrtc
+	url = https://github.com/CalvinNeo/naswebrtc.git

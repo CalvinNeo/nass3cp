@@ -14,6 +14,8 @@ The copy commands support individual regular files and recursive merges between 
 
 The browser also supports optional [nathole transfers](docs/nathole.md). Explicitly enable `nathole.enabled: true` in the NAS JSON configuration to start its managed background service. Without that setting, no nathole process or credential setup runs and the submodule is not required. Choose **S3** or **nathole** in the webpage for each upload/download batch; no transport CLI option is needed. nathole forwards nass3cp's file API one transfer at a time with SHA-256 verification and cancellation, without S3 pipeline or parallel mode. Interrupted uploads can resume from a saved offset; downloads restart from the beginning. New devices enroll through the existing trusted, authenticated NAS control channel; existing `tunnel-keys` pairs can also be imported.
 
+For iPhone Safari downloads without a native app, initialize the optional [naswebrtc gateway](https://github.com/CalvinNeo/naswebrtc) with `git submodule update --init third_party/naswebrtc`. This separate Go service runs on the NAS. It uses Tailscale HTTPS for browsing and signaling, and a direct WebRTC data channel for file contents, with no relay fallback. The current NAS file API requires `nathole.enabled: true`.
+
 ## Security model
 
 - The NAS API uses password authentication. By default, the client prompts securely in the terminal, so the password does not need to be saved in client configuration or shell history.

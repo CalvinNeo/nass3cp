@@ -14,6 +14,8 @@ NAS  ──HTTPS──► R2/S3 ──HTTPS──► 本机    # 从 NAS 下载
 
 网页还支持可选的 [nathole 传输](docs/nathole.md)。只有在 NAS JSON 配置中显式设置 `nathole.enabled: true`，才会启动受管理的后台服务；未启用时不启动 nathole 进程、不初始化凭据，也不要求安装 submodule。在网页上传表单或下载按钮旁选择 **S3** / **nathole**，选择固定到该批文件，无须传输模式命令行参数。nathole 转发 nass3cp 的文件接口，每次传输一个文件，支持 SHA-256 校验和取消，不使用 S3 的 pipeline 或 parallel 模式。上传中断后可从已保存的偏移量续传，下载中断后需从头重试。新设备通过现有可信且经过认证的 NAS 控制信道注册，也可以导入既有 `tunnel-keys` 配对凭据。
 
+如需在 iPhone Safari 中下载文件而不安装原生 App，可用 `git submodule update --init third_party/naswebrtc` 初始化可选的 [naswebrtc 网关](https://github.com/CalvinNeo/naswebrtc/blob/master/README.zh-CN.md)。这个独立的 Go 服务运行在 NAS 上，通过 Tailscale HTTPS 浏览目录和交换信令，文件内容通过 WebRTC 数据通道直传，直连失败时不回退到中继。当前 NAS 文件接口要求启用 `nathole.enabled: true`。
+
 ## 安全模型
 
 - NAS API 使用密码认证。客户端默认在终端安全提示输入密码，不需要把密码保存在客户端配置或命令行历史中。
